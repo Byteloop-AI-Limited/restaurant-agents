@@ -2,15 +2,20 @@
 Parsing helpers that normalize flexible service-hour inputs into the module's internal types
     . to_minutes accepts "HH:MM" strings (incl. HH >= 24), datetime.time, or int minutes
     . parse_intervals_for_day handles list-of-pair (str or int) entries and Interval instances
-    . parse_week converts a raw {weekday_key: list[pair]} dict into {Weekday: list[Interval]}
+    . parse_week converts a raw {weekday_key: list[pair]} dict into {Weekday: list[Interval]}; the optional "dates"
+      key (one-date overrides, see parse_dates) is not a weekday and is skipped
+    . parse_dates converts raw["dates"] ({"YYYY-MM-DD": list[pair]}) into {date: list[Interval]}; the owner's all-day
+      holiday marker [["00:00","00:01"]] (and []) means closed all day. Same storage rule as OrdeloAgent
+      ordelo_datamodels/restaurant_admin/restaurant_service_hours.sql
     . Validates intra-day overlap; cross-day overflow is intentionally not validated
   Functions/Classes:
     . to_minutes
     . parse_intervals_for_day
     . parse_week
+    . parse_dates
 """
 
-from datetime import time
+from datetime import date, time
 
 from .types import Interval, MAX_CLOSE_MIN, Weekday
 
@@ -63,9 +68,27 @@ def parse_intervals_for_day(raw: list) -> list[Interval]:
     return intervals
 
 
+DATES_KEY = "dates"
+ALL_DAY_CLOSED = [["00:00", "00:01"]]
+
+
 def parse_week(raw: dict) -> dict[Weekday, list[Interval]]:
     result: dict[Weekday, list[Interval]] = {wd: [] for wd in Weekday}
     for key, day_intervals in raw.items():
+        if key == DATES_KEY:
+            continue
         weekday = Weekday.from_key(key)
         result[weekday] = parse_intervals_for_day(day_intervals or [])
+    return result
+
+
+def parse_dates(raw: dict) -> dict[date, list[Interval]]:
+    overrides = raw.get(DATES_KEY) if isinstance(raw, dict) else None
+    if not isinstance(overrides, dict):
+        return {}
+    result: dict[date, list[Interval]] = {}
+    for key, day_intervals in overrides.items():
+        day = date.fromisoformat(key)
+        intervals = list(day_intervals or [])
+        result[day] = [] if intervals == ALL_DAY_CLOSED else parse_intervals_for_day(intervals)
     return result

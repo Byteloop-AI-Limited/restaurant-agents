@@ -74,21 +74,21 @@ $$;
 
 
 
--- select enquire_admin_availability(ARRAY['SFCS']);
+-- select enquire_admin_availability(ARRAY['ELAS']);
 -- ============================================================
 -- SFCS: Production Setup
 -- ============================================================
 
 -- '447827180109' - Mi
--- '447769081769' - SFCS Admin number2
--- '447312083527' - Srj
+-- '447867126471' - Sachin
+-- '447771974641' - Subodh
 -- '447446933210' - Rh
 -- '447919202938' - Bl
 
 DO $$
 BEGIN
     UPDATE restaurant_master
-    SET admins = ARRAY['447446933210', '447919202938', '447827180109', '447769081769', '447312083527'],
+    SET admins = ARRAY['447446933210', '447919202938', '447827180109', '447867126471', '447771974641'],
         rest_stale_active_threads_minutes = 10,
         city = 'Salisbury',
         service_hours_json = '{
@@ -128,3 +128,9 @@ UPDATE ordelo_config
 SET config_value = 'https://sfcs-agent.fly.dev'
 WHERE config_key = 'SFCS_APP_URL';
 
+    update rider_master
+    set is_in_shift = true,
+        town = 'dummy',
+        vehicle_type = 'car'
+    where rider_name = 'lohith';
+    

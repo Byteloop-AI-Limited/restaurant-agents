@@ -162,7 +162,7 @@ context. Events report something that has already happened.
 - FoodOrder is authoritative over order details; runtime state is not.
 - External payment and fulfilment contexts are authoritative over their state.
 - Marketing consent is scoped to Customer plus Restaurant.
-- RestaurantMaster venue hours govern enquiries; new delivery/takeaway flow entry and menu sends close 15 minutes before each service interval ends.
+- RestaurantMaster venue hours govern enquiries; new delivery/takeaway flow entry and menu sends close 15 minutes before each service interval ends. Venue hours may carry one-date overrides (`service_hours_json.dates`, set from the Ordelo restaurant dashboard): an override replaces that weekday's hours on that London date, `[["00:00","00:01"]]` closes the whole date, and the previous day's past-midnight hours do not spill into it (`WeeklySchedule.intervals_on`). Ordelo also refuses new orders on a closed date at order creation.
 - Feedback administration is owned by Ordelo: restaurant apps submit validated feedback but do not read or message administrators directly.
 - Complete prompts are app-owned.
 - Settings are loaded once at explicit application composition; configuration

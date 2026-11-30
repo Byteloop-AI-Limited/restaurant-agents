@@ -3,55 +3,72 @@ Weekly service-hours schedule
     . Models a 7-day recurring schedule with per-day intervals and overnight overflow
     . Bound to a ZoneInfo at construction; methods accept aware datetimes
     . Public API: is_open, next_open, current_interval, format_today
-    . Storage shape (JSONB): {"mon": [["12:00", "21:30"]], "fri": [["16:00", "25:00"]], ...}
+    . Storage shape (JSONB): {"mon": [["12:00", "21:30"]], "fri": [["16:00", "25:00"]], ...,
+                              "dates": {"2026-12-25": [["00:00", "00:01"]], "2026-12-24": [["12:00", "18:00"]]}}
+    . A "dates" entry replaces that weekday's hours on that local date only ([["00:00","00:01"]] / [] = closed all
+      day). The previous day's past-midnight hours never spill into an overridden date; an override's own hours may
+      run past midnight. Shared rule with OrdeloAgent restaurant_admin/restaurant_service_hours.sql.
   Functions/Classes:
     . WeeklySchedule
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .formatting import format_minutes
-from .parsing import parse_week
-from .types import Interval, Weekday
+from .parsing import parse_dates, parse_week
+from .types import MINUTES_PER_DAY, Interval, Weekday
 
 
 NEW_ORDER_CUTOFF_MINUTES = 15
 
 
 class WeeklySchedule:
-    __slots__ = ("_intervals", "tz")
+    __slots__ = ("_intervals", "_dates", "tz")
 
     def __init__(
-        self, intervals_by_day: dict[Weekday, list[Interval]], tz: ZoneInfo
+        self,
+        intervals_by_day: dict[Weekday, list[Interval]],
+        tz: ZoneInfo,
+        dates: dict[date, list[Interval]] | None = None,
     ):
         self._intervals: dict[Weekday, list[Interval]] = {
             wd: sorted(intervals_by_day.get(wd, []), key=lambda i: i.open_min)
             for wd in Weekday
         }
+        self._dates: dict[date, list[Interval]] = {
+            d: sorted(ivs, key=lambda i: i.open_min) for d, ivs in (dates or {}).items()
+        }
         self.tz = tz
 
     @classmethod
     def from_dict(cls, raw: dict, tz: ZoneInfo) -> "WeeklySchedule":
-        return cls(parse_week(raw), tz)
+        return cls(parse_week(raw), tz, parse_dates(raw))
 
     def intervals_for(self, day: Weekday) -> list[Interval]:
         return list(self._intervals[day])
+
+    def intervals_on(self, day: date) -> list[Interval]:
+        """The intervals that apply on one local date: its override, else its weekday's."""
+        if day in self._dates:
+            return list(self._dates[day])
+        return list(self._intervals[Weekday(day.weekday())])
 
     def is_open(self, at: datetime) -> bool:
         return self.current_interval(at) is not None
 
     def current_interval(self, at: datetime) -> Interval | None:
         local = self._to_local(at)
-        today = Weekday(local.weekday())
+        today = local.date()
         now_min = local.hour * 60 + local.minute
 
-        for interval in self._intervals[today]:
+        for interval in self.intervals_on(today):
             if interval.open_min <= now_min < interval.close_min:
                 return interval
 
-        prev = Weekday((today - 1) % 7)
-        for interval in self._intervals[prev]:
+        if today in self._dates:  # no spill from yesterday into an overridden date
+            return None
+        for interval in self.intervals_on(today - timedelta(days=1)):
             if interval.crosses_midnight and now_min < interval.overflow_min:
                 return interval
 
@@ -62,13 +79,11 @@ class WeeklySchedule:
             return at
 
         local = self._to_local(at)
-        today = Weekday(local.weekday())
         now_min = local.hour * 60 + local.minute
         local_date = local.date()
 
         for offset in range(8):
-            day = Weekday((today + offset) % 7)
-            candidates = self._intervals[day]
+            candidates = self.intervals_on(local_date + timedelta(days=offset))
             if offset == 0:
                 candidates = [i for i in candidates if i.open_min > now_min]
             if candidates:
@@ -114,10 +129,14 @@ class WeeklySchedule:
 
         local = self._to_local(at)
         now_min = local.hour * 60 + local.minute
-        today = Weekday(local.weekday())
-        if interval not in self._intervals[today] and interval.crosses_midnight:
-            now_min += 24 * 60
-        return now_min < interval.close_min - NEW_ORDER_CUTOFF_MINUTES
+        today = local.date()
+        from_today = interval in self.intervals_on(today) and interval.open_min <= now_min
+        close_min = interval.close_min
+        if not from_today and interval.crosses_midnight:
+            now_min += MINUTES_PER_DAY
+        elif interval.crosses_midnight and (today + timedelta(days=1)) in self._dates:
+            close_min = MINUTES_PER_DAY  # tomorrow is overridden: tonight's hours stop at midnight
+        return now_min < close_min - NEW_ORDER_CUTOFF_MINUTES
 
     def format_week(self) -> str:
         """Return a compact, customer-readable weekly venue schedule."""

@@ -131,3 +131,44 @@ def test_to_dict_minutes_roundtrip_shape():
     assert out["mon"] == [[720, 1290]]
     assert out["fri"] == [[960, 1500]]
     assert out["sat"] == []
+
+
+# ---- one-date overrides: service_hours_json["dates"] (OrdeloAgent restaurant_service_hours.sql rule) -----------------
+from datetime import datetime as _dt  # noqa: E402
+from zoneinfo import ZoneInfo as _Zone  # noqa: E402
+
+from restaurant_agent_runtime.services.service_hours import WeeklySchedule as _WS  # noqa: E402
+
+_LON = _Zone("Europe/London")
+_WEEK = {d: [["12:00", "22:00"]] for d in ("mon", "tue", "wed", "thu", "sun")}
+_WEEK.update({"fri": [["12:00", "25:00"]], "sat": [["12:00", "23:00"]]})
+
+
+def _dec(d, h, m=0):
+    return _dt(2026, 12, d, h, m, tzinfo=_LON)  # 2026-12-04 is a Friday
+
+
+def test_dates_key_no_longer_breaks_parsing_and_other_days_are_weekly():
+    s = _WS.from_dict({**_WEEK, "dates": {"2027-01-01": [["00:00", "00:01"]]}}, _LON)
+    assert s.is_open(_dec(3, 13)) and s.format_week().startswith("Mon: ")
+
+
+def test_all_day_holiday_closes_the_date_and_blocks_the_spill():
+    s = _WS.from_dict({**_WEEK, "dates": {"2026-12-05": [["00:00", "00:01"]]}}, _LON)
+    assert not s.is_open(_dec(5, 15)) and not s.is_open(_dec(5, 0, 30))
+    assert _WS.from_dict(_WEEK, _LON).is_open(_dec(5, 0, 30))      # the weekly spill without the override
+    assert s.next_open(_dec(5, 15)) == _dec(6, 12)
+    assert "We open Sunday at" in s.format_today(_dec(5, 15))
+    assert s.accepts_new_orders(_dec(4, 23, 30)) and not s.accepts_new_orders(_dec(4, 23, 50))  # Friday stops at midnight
+
+
+def test_early_close_and_special_hours_past_midnight():
+    s = _WS.from_dict({**_WEEK, "dates": {"2026-12-03": [["12:00", "18:00"]], "2026-12-06": [["10:00", "26:00"]]}}, _LON)
+    assert s.accepts_new_orders(_dec(3, 17, 40)) and not s.accepts_new_orders(_dec(3, 17, 50))
+    assert not s.is_open(_dec(3, 18, 30))
+    assert s.is_open(_dec(7, 1, 30)) and s.accepts_new_orders(_dec(7, 1, 30))
+
+
+def test_overnight_spill_cutoff_is_counted_from_yesterday():
+    s = _WS.from_dict({d: [["16:00", "25:00"]] for d in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")}, _LON)
+    assert s.accepts_new_orders(_dec(5, 0, 30)) and not s.accepts_new_orders(_dec(5, 0, 50))

@@ -293,6 +293,15 @@ The RestaurantMaster-owned weekly availability schedule. `WeeklySchedule` is
 the parsed runtime value used to determine open/closed behavior and the next
 opening time.
 
+It may also hold one-date overrides under `"dates"` (`{"YYYY-MM-DD": [[open,
+close], ...]}`, London dates), set from the Ordelo restaurant dashboard. A
+date's list replaces that weekday's hours on that date only, and
+`[["00:00","00:01"]]` (or `[]`) means closed all day. The previous day's
+past-midnight hours do not spill into an overridden date. `parse_dates` and
+`WeeklySchedule.intervals_on` implement the rule. It is shared with OrdeloAgent
+(`ordelo_datamodels/restaurant_admin/restaurant_service_hours.sql`), which also
+refuses new orders on a closed date at order creation.
+
 ### Venue Hours
 
 The RestaurantMaster `service_hours_json` schedule governing whether the

@@ -71,14 +71,12 @@ select enquire_admin_availability(ARRAY['SFCS']);
 -- ============================================================
 
 '447404400824' - BNAT restaurant admin phone
-'447368340430' - BNAT Staff
-'447960554321' - BNAT Staff (Sai Reddy)
 '447459069868' - BNAT Staff (Bharath)
 '447446933210' - Rh
 '447919202938' - Bl;
 
 update restaurant_master
-set admins = Array[ '447404400824','447368340430','447960554321','447459069868','447446933210', '447919202938'],
+set admins = Array[ '447404400824','447459069868','447446933210', '447919202938'],
     rest_stale_active_threads_minutes = 10,
     city='Orpington',
     service_hours_json = '{
