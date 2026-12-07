@@ -2,8 +2,16 @@
 
 All authority is in service-role RPCs in OrdeloAgent
 ordelo_datamodels/notifications/ordelo_wa_progress.sql and, for the S1a saved-details code
-(Progress.reply -> ordelo_wa_profile_check_claim), ordelo_datamodels/ordering/ordelo_wa_profile.sql. Outputs are fixed and
-never include a private order grant, item, address, code or rider detail.
+(Progress.reply -> ordelo_wa_profile_check_claim), ordelo_datamodels/ordering/ordelo_wa_profile.sql. Public progress and
+replies are fixed and never include a private order grant, item, address, code or rider detail.
+
+Private releases (ADR-0027), only after the order-page holder typed the code this chat received:
+  Progress.details(ticket) -> ordelo_wa_rich_claim (the code, or the one-time summary), then
+    ordelo_wa_private_link_claim(ticket, sha256(token)) -> the chat's own full order-page link <storefront>/o/<token>
+    ordelo_wa_handover_claim(ticket) -> the delivery handover code, if the current dispatch is assigned or picked up
+  Progress.deliver(ticket) -> after a rider_assigned / on_its_way send, ordelo_wa_handover_claim(ticket) (the
+    assignment wake; both paths converge on one claim per dispatch).
+The raw link token exists only here, for the one send; neither the token, the link nor the code is logged.
 """
 
 import asyncio
@@ -39,9 +47,15 @@ STOP_FAILED = "Sorry, we couldn't process STOP just now. Please send STOP again 
 CODE = ("Your Ordelo code is {code}. Type it on the checkout page to use your saved details. "
         "Don't share it: Ordelo will never ask you for this code.")
 CODE_REFUSED = "This link has expired or can't be used right now. Go back to the checkout page and try again."
-DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to see your order details here. "
-                "Don't share it: Ordelo will never ask you for this code.")
+DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to get your private order link "
+                "here. Don't share it: Ordelo will never ask you for this code.")
 DETAILS_ON = "Order details are on for {order}:\n{details}"
+PRIVATE_LINK = ("Your private order page for {order}:\n{url}\n"
+                "Anyone with this link can see your order and address, so don't forward it. It stops working if you "
+                "reply STOP.")
+HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when your order arrives. "
+            "Ordelo will never ask you for it.")
+HANDOVER_STATES = ("rider_assigned", "on_its_way")
 
 
 def render(state: dict[str, Any]) -> str:
@@ -68,9 +82,10 @@ def render_details(details: dict[str, Any] | None) -> str:
 
 
 class Progress:
-    def __init__(self, db: Any, wa: Any) -> None:
+    def __init__(self, db: Any, wa: Any, storefront: Any = None) -> None:
         self._db = db
         self._wa = wa
+        self._storefront = storefront
 
     async def _rpc(self, name: str, **params: Any) -> Any:
         return await asyncio.to_thread(lambda: self._db.rpc(name, params).execute().data)
@@ -139,20 +154,59 @@ class Progress:
         finally:
             await self._rpc("ordelo_wa_finish", p_ticket=ticket, p_accepted=accepted)
         logger.info("ordelo_wa: order={} provider_accepted={}", state["order_number"], accepted)
+        if state.get("state") in HANDOVER_STATES:
+            await self._handover(ticket)
 
     async def details(self, ticket: str) -> None:
         """S3 wake: send the code for a new check, or the one-time summary after the page verified it."""
         code = f"{secrets.randbelow(10**6):06d}"
         claim = await self._rpc("ordelo_wa_rich_claim", p_ticket=ticket,
                                 p_code_hash=hashlib.sha256(code.encode()).hexdigest())
-        if not claim:
-            return
-        if claim.get("kind") == "code":
-            text = DETAILS_CODE.format(order=claim["order_number"], code=code)
-        else:
-            text = DETAILS_ON.format(order=claim["order_number"], details=render_details(claim.get("details")))
+        if claim:
+            if claim.get("kind") == "code":
+                text = DETAILS_CODE.format(order=claim["order_number"], code=code)
+            else:
+                text = DETAILS_ON.format(order=claim["order_number"], details=render_details(claim.get("details")))
+            await self._send(claim, text, claim.get("kind"))
+            if claim.get("kind") == "code":
+                return
+        # A verified check (or a retry of its wake): the private link once, then the handover code if eligible.
+        await self._private_link(ticket)
+        await self._handover(ticket)
+
+    async def _send(self, claim: dict[str, Any], text: str, kind: Any) -> None:
+        accepted = False
         try:
             await self._wa.send_message(to=claim["destination"], text=text)
+            accepted = True
         except Exception as exc:
-            logger.warning("ordelo_wa: details send unconfirmed error_type={}", type(exc).__name__)
-        logger.info("ordelo_wa: details order={} kind={}", claim["order_number"], claim.get("kind"))
+            logger.warning("ordelo_wa: {} send unconfirmed error_type={}", kind, type(exc).__name__)
+        logger.info("ordelo_wa: details order={} kind={} provider_accepted={}", claim["order_number"], kind, accepted)
+
+    async def _private_link(self, ticket: str) -> None:
+        if self._storefront is None:
+            return
+        try:
+            base = await self._storefront.base()  # before minting: never a grant without a link to send
+        except Exception as exc:
+            logger.warning("ordelo_wa: private link skipped, storefront unavailable error_type={}", type(exc).__name__)
+            return
+        token = secrets.token_urlsafe(32)
+        try:
+            claim = await self._rpc("ordelo_wa_private_link_claim", p_ticket=ticket,
+                                    p_token_hash=hashlib.sha256(token.encode()).hexdigest())
+        except Exception as exc:
+            logger.warning("ordelo_wa: private link claim failed error_type={}", type(exc).__name__)
+            return
+        if claim:
+            url = f"{base.rstrip('/')}/o/{token}"
+            await self._send(claim, PRIVATE_LINK.format(order=claim["order_number"], url=url), "link")
+
+    async def _handover(self, ticket: str) -> None:
+        try:
+            claim = await self._rpc("ordelo_wa_handover_claim", p_ticket=ticket)
+        except Exception as exc:
+            logger.warning("ordelo_wa: handover claim failed error_type={}", type(exc).__name__)
+            return
+        if claim and re.fullmatch(r"[0-9]{1,8}", str(claim.get("code") or "")):
+            await self._send(claim, HANDOVER.format(order=claim["order_number"], code=claim["code"]), "handover")

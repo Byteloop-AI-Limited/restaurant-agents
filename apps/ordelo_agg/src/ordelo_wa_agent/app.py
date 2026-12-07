@@ -91,7 +91,7 @@ def create_ordelo_wa_app(
     app = FastAPI(title="Ordelo WhatsApp peer", lifespan=lifespan)
     wa_client = wa_factory(settings, app)
     storefront = storefront_factory(settings)
-    progress = Progress(settings.database_client, wa_client)
+    progress = Progress(settings.database_client, wa_client, storefront)
     conversation = conversation_factory(settings)
     inbound = InboundHandler(settings, wa_client, storefront, progress, conversation=conversation,
                              responder=responder_factory(settings))
