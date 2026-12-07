@@ -7,9 +7,19 @@ from ordelo_wa_agent.intent import classify
 TOWNS = ("salisbury", "orpington")
 
 
-@pytest.mark.parametrize("text", ["STOP", "stop", " Stop. ", "unsubscribe", "stop updates"])
-def test_stop(text):
+@pytest.mark.parametrize("text", ["STOP", "stop", " Stop. ", "stop!"])
+def test_bare_stop(text):
     assert classify(text, TOWNS).kind == "stop"
+
+
+@pytest.mark.parametrize("text", ["unsubscribe", "stop updates", "Cancel updates."])
+def test_order_only_aliases(text):
+    assert classify(text, TOWNS).kind == "stop_updates"
+
+
+@pytest.mark.parametrize("text", ["stop it please", "don't stop", "STOP STOP"])
+def test_stop_inside_a_sentence_is_not_stop(text):
+    assert classify(text, TOWNS).kind not in ("stop", "stop_updates")
 
 
 def test_invitation_wins_over_shopping_words():

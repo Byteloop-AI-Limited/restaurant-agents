@@ -4,6 +4,9 @@ SQL: OrdeloAgent ordelo_datamodels/agent_threads/ordelo_wa_threads.sql
   ConversationStore._allocate() -> ordelo_wa_thread_for_turn(p_recipient, p_touch)
   ConversationStore.followup()  -> ordelo_wa_thread_for_turn, then ordelo_wa_thread_current (recheck)
   ConversationStore.close()     -> ordelo_wa_thread_close(p_thread_id)
+SQL: OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_consent.sql
+  ConversationStore.consent_issue() -> ordelo_wa_consent_issue; consent_sent() -> ordelo_wa_consent_sent
+  ConversationStore.consent()       -> ordelo_wa_consent_choose + the close event on that thread, one transaction
 Checkpoints: langgraph-checkpoint-postgres tables (checkpoints, checkpoint_blobs, checkpoint_writes), already on live.
 
 Each storage operation borrows ONE connection from the peer's own pool, opens an explicit transaction and binds
@@ -171,6 +174,38 @@ class ConversationStore:
         cur = await conn.execute("SELECT public.ordelo_wa_thread_current(%s)", (sender,))
         out = (await cur.fetchone())[0] or {}
         return out.get("thread_id") if out.get("result") == "active" else None
+
+    async def consent(self, sender: str, token_hash: bytes, context_id: str | None) -> str:
+        """A tapped Yes/No: store it, close the prompt's original thread and record the close event, atomically."""
+        async with self._gate(sender):
+            pool = await self._pool_provider()
+            async with pool.connection(timeout=ACQUIRE_TIMEOUT) as conn:
+                async with conn.transaction():
+                    await self._limits(conn)
+                    cur = await conn.execute("SELECT public.ordelo_wa_consent_choose(%s, %s, %s)",
+                                             (sender, token_hash, context_id))
+                    out = (await cur.fetchone())[0] or {}
+                    result = str(out.get("result") or "invalid")
+                    if result in ("yes", "no"):
+                        app = self._graph.compile(checkpointer=self._saver_factory(conn))
+                        await app.ainvoke({"turns": [{"role": "event", "kind": "consent", "choice": result,
+                                                      "closed": True}]},
+                                          {"configurable": {"thread_id": out["thread_id"]}})
+            return result
+
+    async def consent_issue(self, sender: str, thread_id: str, yes_hash: bytes, no_hash: bytes, ttl: int) -> dict:
+        return await self._call("SELECT public.ordelo_wa_consent_issue(%s, %s, %s, %s, %s)",
+                                (sender, thread_id, yes_hash, no_hash, ttl))
+
+    async def consent_sent(self, sender: str, generation: int, message_id: str) -> bool:
+        return bool(await self._call("SELECT public.ordelo_wa_consent_sent(%s, %s, %s)", (sender, generation, message_id)))
+
+    async def _call(self, sql: str, params: tuple) -> Any:
+        pool = await self._pool_provider()
+        async with pool.connection(timeout=ACQUIRE_TIMEOUT) as conn:
+            async with conn.transaction():
+                await self._limits(conn)
+                return (await (await conn.execute(sql, params)).fetchone())[0]
 
     async def close(self, thread_id: str) -> str:
         pool = await self._pool_provider()

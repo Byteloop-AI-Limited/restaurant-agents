@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ordelo_wa_agent import messages
+from ordelo_wa_agent import progress as progress_module
 from ordelo_wa_agent.app import create_ordelo_wa_app
 from ordelo_wa_agent.settings import settings_from_values
 from ordelo_wa_agent.storefront import Storefront, shopping_link
@@ -46,9 +47,11 @@ class FakeConfigDb:
         if name == "ordelo_wa_hint_create":  # S6: a postcode hint for the storefront link
             self.hints = getattr(self, "hints", []) + [args]
             return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "hint_result", True)))
-        assert name == "ordelo_wa_stop"
+        assert name in ("ordelo_wa_stop", "ordelo_wa_dual_stop")
         assert args == {"p_sender": PHONE}
-        return SimpleNamespace(execute=lambda: SimpleNamespace(data=None))
+        self.stops = getattr(self, "stops", []) + [name]
+        data = {"result": "stopped", "subscriptions": 0} if name == "ordelo_wa_dual_stop" else None
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=data))
 
     def table(self, name):
         assert name == "ordelo_config"
@@ -93,7 +96,9 @@ class FakeWa:
 def _flatten(kwargs):
     """A menu card is recorded as {to, text: body, url, button}; a plain text message stays {to, text}."""
     button = kwargs.pop("buttons", None)
-    if button is not None:
+    if isinstance(button, list):  # reply buttons (consent card) are kept as they are
+        kwargs["buttons"] = button
+    elif button is not None:
         kwargs.update(url=button.url, button=button.title)
     return kwargs
 
@@ -273,7 +278,7 @@ async def test_every_sender_gets_the_same_link_for_the_same_town():
 
 
 @pytest.mark.parametrize("text,reply", [
-    ("STOP", messages.STOPPED), ("ORDELO-INV-abcdefghijklmnop1234 updates", "This update link has expired or already been used. Open your order page for a fresh link."),
+    ("STOP", progress_module.STOP_ALL), ("stop updates", messages.STOPPED), ("ORDELO-INV-abcdefghijklmnop1234 updates", "This update link has expired or already been used. Open your order page for a fresh link."),
     ("thanks", messages.HELP), (None, messages.HELP),
 ])
 async def test_non_shopping_intents_never_read_config(text, reply):

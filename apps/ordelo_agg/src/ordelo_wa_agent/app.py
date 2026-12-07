@@ -15,6 +15,7 @@ from typing import Any, Callable
 from fastapi import FastAPI, Header, HTTPException, Response
 
 from ordelo_wa_agent.agent import Responder
+from ordelo_wa_agent.consent import ConsentCallback, is_consent_callback
 from ordelo_wa_agent.conversation import ConversationStore
 from ordelo_wa_agent.inbound import InboundHandler
 from ordelo_wa_agent.progress import PHONE, Progress
@@ -59,10 +60,14 @@ def _default_responder(settings: OrdeloWaSettings) -> Any:
         return None
 
 
-def _register_handlers(wa_client: Any, inbound: InboundHandler) -> None:
-    from pywa.handlers import MessageHandler
+def _register_handlers(wa_client: Any, inbound: InboundHandler, consent: Any = None) -> None:
+    from pywa import filters
+    from pywa.handlers import CallbackButtonHandler, MessageHandler
 
-    wa_client.add_handlers(MessageHandler(inbound))
+    handlers = [MessageHandler(inbound)]
+    if consent is not None:  # only this peer's strict consent action; never a restaurant /SelectConsent
+        handlers.append(CallbackButtonHandler(callback=consent, filters=filters.new(is_consent_callback)))
+    wa_client.add_handlers(*handlers)
 
 
 def create_ordelo_wa_app(
@@ -70,7 +75,7 @@ def create_ordelo_wa_app(
     settings_loader: Callable[[], OrdeloWaSettings] = load_settings,
     wa_factory: Callable[[OrdeloWaSettings, FastAPI], Any] = _default_wa_factory,
     storefront_factory: Callable[[OrdeloWaSettings], Any] = _default_storefront,
-    register_handlers: Callable[[Any, InboundHandler], None] = _register_handlers,
+    register_handlers: Callable[..., None] = _register_handlers,
     conversation_factory: Callable[[OrdeloWaSettings], Any] = _default_conversation,
     responder_factory: Callable[[OrdeloWaSettings], Any] = _default_responder,
 ) -> FastAPI:
@@ -90,7 +95,8 @@ def create_ordelo_wa_app(
     inbound = InboundHandler(settings, wa_client, storefront, progress, conversation=conversation,
                              responder=responder_factory(settings))
     app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa_client, storefront, inbound, conversation)
-    register_handlers(wa_client, inbound)
+    consent = ConsentCallback(settings, wa_client, conversation) if conversation is not None else None
+    register_handlers(wa_client, inbound, consent)
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz():

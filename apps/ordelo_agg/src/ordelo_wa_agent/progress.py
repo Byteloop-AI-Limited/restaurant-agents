@@ -34,6 +34,8 @@ _LABELS = {
 UNAVAILABLE = "I couldn’t check order updates right now. Please try again or check your private order page."
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
+STOP_ALL = "Done. You won't get Ordelo marketing messages or order updates from this chat."
+STOP_FAILED = "Sorry, we couldn't process STOP just now. Please send STOP again in a minute."
 CODE = ("Your Ordelo code is {code}. Type it on the checkout page to use your saved details. "
         "Don't share it: Ordelo will never ask you for this code.")
 CODE_REFUSED = "This link has expired or can't be used right now. Go back to the checkout page and try again."
@@ -77,7 +79,14 @@ class Progress:
         if not PHONE.fullmatch(sender):
             return None
         try:
-            if intent == "stop":
+            if intent == "stop":  # bare STOP: marketing and order updates, one transaction (ordelo_wa_consent.sql)
+                try:
+                    out = await self._rpc("ordelo_wa_dual_stop", p_sender=sender)
+                except Exception as exc:
+                    logger.warning("ordelo_wa: dual stop failed error_type={}", type(exc).__name__)
+                    return STOP_FAILED
+                return STOP_ALL if (out or {}).get("result") == "stopped" else STOP_FAILED
+            if intent == "stop_updates":  # order-updates-only aliases (ADR-0028)
                 await self._rpc("ordelo_wa_stop", p_sender=sender)
                 return STOP
             if intent == "saved_details":

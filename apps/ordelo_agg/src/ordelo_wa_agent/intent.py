@@ -16,9 +16,11 @@ from dataclasses import dataclass
 from ordelo_wa_agent.privacy import SHOPPING_LANGUAGE
 from typing import Literal
 
-Kind = Literal["stop", "saved_details", "invitation", "status", "shopping", "followup", "other"]
+Kind = Literal["stop", "stop_updates", "saved_details", "invitation", "status", "shopping", "followup", "other"]
 
-_STOP = re.compile(r"^\s*(stop|unsubscribe|stop updates|cancel updates)\s*[.!]?\s*$", re.IGNORECASE)
+# Bare STOP ends Ordelo marketing AND current order updates (dual STOP, ADR-0028); the aliases stay order-updates-only.
+_STOP = re.compile(r"^\s*stop\s*[.!]?\s*$", re.IGNORECASE)
+_STOP_UPDATES = re.compile(r"^\s*(unsubscribe|stop updates|cancel updates)\s*[.!]?\s*$", re.IGNORECASE)
 # S5 invitations carry an opaque token; S1 only recognises the shape so it is never treated as shopping.
 _INVITATION = re.compile(r"\bORDELO-INV-[A-Za-z0-9_-]{16,}\b")
 # S1a: the checkout page's "Use my saved details" prefill (OrdeloAgent ordering/ordelo_wa_profile.sql).
@@ -54,6 +56,8 @@ def classify(text: str | None, towns: tuple[str, ...] = ()) -> Intent:
     text = (text or "")[:1000]
     if _STOP.match(text):
         return Intent("stop")
+    if _STOP_UPDATES.match(text):
+        return Intent("stop_updates")
     if _SAVED_DETAILS.search(text):
         return Intent("saved_details")
     if _INVITATION.search(text):
