@@ -22,6 +22,8 @@ from typing import Any
 
 from loguru import logger
 
+from ordelo_wa_agent.menu_card import send_url_card
+
 TOKEN = re.compile(r"(?:^|\s)ORDELO-INV-([A-Za-z0-9_-]{43})(?=\s|$)")
 ME_TOKEN = re.compile(r"(?:^|\s)ORDELO-ME-([A-Za-z0-9_-]{43})(?=\s|$)")
 REFERENCE = re.compile(r"\b[A-Z0-9]{4}-[A-Z]{4}-\d+\b", re.IGNORECASE)
@@ -29,8 +31,10 @@ PHONE = re.compile(r"[1-9][0-9]{6,14}")
 
 _LABELS = {
     "awaiting_payment": "Payment is still pending.",
-    "waiting_for_restaurant": "Payment is confirmed. We’re waiting for the restaurant.",
+    "waiting_for_restaurant": "Payment authorised. We’re waiting for the restaurant to accept your order.",
+    "accepted": "The restaurant has accepted your order.",
     "preparing": "The restaurant is preparing your order.",
+    "looking_for_rider": "The restaurant is preparing your order. We’re finding a rider.",
     "rider_assigned": "A rider has been assigned.",
     "on_its_way": "Your order is on its way.",
     "ready_for_collection": "Your order is ready to collect.",
@@ -38,7 +42,23 @@ _LABELS = {
     "collected": "Your order was collected.",
     "cancelled": "Your order was cancelled.",
 }
+# Keys the SQL projection adds (ordelo_wa_progress_state); anything else in a snapshot is never rendered.
+_RIDER_CHANGED = {
+    "looking_for_rider": "Your rider couldn’t continue, so we’re finding another rider.",
+    "rider_assigned": "A new rider has been assigned.",
+}
+_REASONS = {
+    "no_rider": "Your order was cancelled because no rider was available.",
+    "restaurant_declined": "The restaurant couldn’t accept your order, so it was cancelled.",
+    "not_answered": "The restaurant didn’t confirm your order in time, so it was cancelled.",
+}
+_PAYMENT = {
+    "released": "Your payment hold has been released.",
+    "release_pending": "We’re releasing your payment hold.",
+    "refund_pending": "We’re arranging your refund.",
+}
 
+UPDATED = "Your order has an update. Check your order page for details."
 UNAVAILABLE = "I couldn’t check order updates right now. Please try again or check your private order page."
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
@@ -50,16 +70,25 @@ CODE_REFUSED = "This link has expired or can't be used right now. Go back to the
 DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to get your private order link "
                 "here. Don't share it: Ordelo will never ask you for this code.")
 DETAILS_ON = "Order details are on for {order}:\n{details}"
-PRIVATE_LINK = ("Your private order page for {order}:\n{url}\n"
+PRIVATE_LINK = ("Your private order page for {order}.\n"
                 "Anyone with this link can see your order and address, so don't forward it. It stops working if you "
                 "reply STOP.")
+PRIVATE_LINK_BUTTON = "Open order page"
 HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when your order arrives. "
             "Ordelo will never ask you for it.")
 HANDOVER_STATES = ("rider_assigned", "on_its_way")
 
 
 def render(state: dict[str, Any]) -> str:
-    label = _LABELS[state["state"]]
+    """A state this peer doesn't know yet (SQL applied before the peer) still renders, generically."""
+    name = state.get("state")
+    label = _LABELS.get(name, UPDATED)
+    if state.get("rider_changed") and name in _RIDER_CHANGED:
+        label = _RIDER_CHANGED[name]
+    if name == "cancelled":
+        label = _REASONS.get(state.get("reason"), label)
+        if state.get("payment") in _PAYMENT:
+            label += " " + _PAYMENT[state["payment"]]
     pickup = state.get("pickup")
     if pickup and re.fullmatch(r"[0-2][0-9]:[0-5][0-9]", pickup):
         subject = "Collection" if state["collection"] else "Restaurant pickup"
@@ -174,10 +203,13 @@ class Progress:
         await self._private_link(ticket)
         await self._handover(ticket)
 
-    async def _send(self, claim: dict[str, Any], text: str, kind: Any) -> None:
+    async def _send(self, claim: dict[str, Any], text: str, kind: Any, url: str | None = None) -> None:
         accepted = False
         try:
-            await self._wa.send_message(to=claim["destination"], text=text)
+            if url:  # one URL-button card; the bearer URL is never logged
+                await send_url_card(self._wa, to=claim["destination"], url=url, body=text, title=PRIVATE_LINK_BUTTON)
+            else:
+                await self._wa.send_message(to=claim["destination"], text=text)
             accepted = True
         except Exception as exc:
             logger.warning("ordelo_wa: {} send unconfirmed error_type={}", kind, type(exc).__name__)
@@ -200,7 +232,7 @@ class Progress:
             return
         if claim:
             url = f"{base.rstrip('/')}/o/{token}"
-            await self._send(claim, PRIVATE_LINK.format(order=claim["order_number"], url=url), "link")
+            await self._send(claim, PRIVATE_LINK.format(order=claim["order_number"]), "link", url=url)
 
     async def _handover(self, ticket: str) -> None:
         try:

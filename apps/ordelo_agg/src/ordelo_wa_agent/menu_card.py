@@ -1,4 +1,7 @@
-"""The Ordelo menu card: one native WhatsApp URL button ("Open menu") on the bound Ordelo client.
+"""Ordelo URL cards: one native WhatsApp URL button on the bound Ordelo client.
+
+send_url_card is the shared sender; send_menu_card ("Open menu") and progress.Progress's private order-page link
+("Open order page") use it.
 
 Owner decision (plans/ordelo-wa-conversation/agent-and-threads.md, "WhatsApp card, enquiry and CTA"): every
 shopping reply is one Ordelo-branded card whose single button opens the link the handler already built
@@ -17,20 +20,26 @@ from loguru import logger
 BUTTON_TITLE = "Open menu"
 
 
-def _button(url: str) -> Any:
+def _button(url: str, title: str = BUTTON_TITLE) -> Any:
     from pywa.types import ButtonUrl
 
-    return ButtonUrl(title=BUTTON_TITLE, url=url)
+    return ButtonUrl(title=title, url=url)
 
 
-async def send_menu_card(wa: Any, *, to: str, url: str, body: str, image: str | None = None) -> None:
+async def send_url_card(wa: Any, *, to: str, url: str, body: str, title: str, image: str | None = None) -> None:
+    """One provider attempt. Only a construction failure (before any send) falls back to the body with the URL inline.
+    The URL is never logged: for the order-page card it is a bearer link."""
     try:
-        button = _button(url)
+        button = _button(url, title)
     except Exception as exc:  # construction only: nothing has been sent yet
-        logger.warning("ordelo_wa: menu card unavailable error_type={}", type(exc).__name__)
+        logger.warning("ordelo_wa: url card unavailable title={} error_type={}", title, type(exc).__name__)
         await wa.send_message(to=to, text=f"{body}\n{url}")
         return
     if image:
         await wa.send_image(to=to, image=image, caption=body, buttons=button)
     else:
         await wa.send_message(to=to, text=body, buttons=button)
+
+
+async def send_menu_card(wa: Any, *, to: str, url: str, body: str, image: str | None = None) -> None:
+    await send_url_card(wa, to=to, url=url, body=body, title=BUTTON_TITLE, image=image)

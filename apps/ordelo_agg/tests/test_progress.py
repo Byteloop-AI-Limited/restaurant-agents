@@ -2,6 +2,8 @@ from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from ordelo_wa_agent.progress import Progress
 
 
@@ -122,7 +124,8 @@ async def test_verified_wake_sends_summary_link_and_handover_code_as_separate_me
     await Progress(db, wa, FakeStorefront()).details("T1")
     texts = [c.kwargs["text"] for c in wa.send_message.await_args_list]
     assert len(texts) == 3 and all(c.kwargs["to"] == "447700900001" for c in wa.send_message.await_args_list)
-    assert "https://order.example/o/" + "T" * 43 in texts[1] and "4321" not in texts[1]
+    assert wa.send_message.await_args_list[1].kwargs["buttons"].url == "https://order.example/o/" + "T" * 43
+    assert "4321" not in texts[1] and "/o/" not in texts[1]
     assert "4321" in texts[2] and "/o/" not in texts[2]
     assert ("ordelo_wa_private_link_claim", {"p_ticket": "T1", "p_token_hash": sha256(b"T" * 43).hexdigest()}) in db.calls
 
@@ -155,3 +158,60 @@ async def test_other_progress_states_do_not_claim_the_code():
     db = Db({"ordelo_wa_claim": state})
     await Progress(db, SimpleNamespace(send_message=AsyncMock())).deliver("D1")
     assert "ordelo_wa_handover_claim" not in [c[0] for c in db.calls]
+
+
+async def test_private_link_is_one_url_card_and_the_token_matches_the_claim(monkeypatch):
+    from ordelo_wa_agent import progress as module
+
+    monkeypatch.setattr(module.secrets, "token_urlsafe", lambda n: "T" * 43)
+    db = Db({"ordelo_wa_private_link_claim": {"kind": "link", **CHAT_CLAIM}})
+    wa = SimpleNamespace(send_message=AsyncMock())
+    await Progress(db, wa, FakeStorefront("https://order.example/")).details("T1")
+    (call,) = wa.send_message.await_args_list
+    assert "/o/" not in call.kwargs["text"] and "don't forward it" in call.kwargs["text"]
+    button = call.kwargs["buttons"]
+    assert button.title == "Open order page" and button.url == "https://order.example/o/" + "T" * 43
+    assert ("ordelo_wa_private_link_claim", {"p_ticket": "T1", "p_token_hash": sha256(b"T" * 43).hexdigest()}) in db.calls
+
+
+async def test_private_link_falls_back_to_inline_text_without_logging_it(monkeypatch):
+    from loguru import logger
+
+    from ordelo_wa_agent import menu_card, progress as module
+
+    monkeypatch.setattr(module.secrets, "token_urlsafe", lambda n: "T" * 43)
+    monkeypatch.setattr(menu_card, "_button", lambda *a: (_ for _ in ()).throw(ValueError("bad")))
+    logs = []
+    sink = logger.add(lambda m: logs.append(str(m)))
+    try:
+        db = Db({"ordelo_wa_private_link_claim": {"kind": "link", **CHAT_CLAIM}})
+        wa = SimpleNamespace(send_message=AsyncMock())
+        await Progress(db, wa, FakeStorefront()).details("T1")
+    finally:
+        logger.remove(sink)
+    (call,) = wa.send_message.await_args_list
+    assert call.kwargs["text"].endswith("\nhttps://order.example/o/" + "T" * 43) and "buttons" not in call.kwargs
+    assert not any("T" * 43 in line for line in logs)
+
+
+@pytest.mark.parametrize("state,expected", [
+    ({"state": "waiting_for_restaurant"}, "Payment authorised. We’re waiting for the restaurant to accept your order."),
+    ({"state": "accepted"}, "The restaurant has accepted your order."),
+    ({"state": "looking_for_rider", "pickup": "18:40"},
+     "The restaurant is preparing your order. We’re finding a rider. Restaurant pickup estimate: 18:40 UK time."),
+    ({"state": "looking_for_rider", "rider_changed": True}, "Your rider couldn’t continue, so we’re finding another rider."),
+    ({"state": "rider_assigned", "rider": 1514}, "A rider has been assigned."),
+    ({"state": "rider_assigned", "rider": 1516, "rider_changed": True}, "A new rider has been assigned."),
+    ({"state": "cancelled", "reason": "no_rider", "payment": "release_pending"},
+     "Your order was cancelled because no rider was available. We’re releasing your payment hold."),
+    ({"state": "cancelled", "reason": "not_answered", "payment": "released"},
+     "The restaurant didn’t confirm your order in time, so it was cancelled. Your payment hold has been released."),
+    ({"state": "cancelled", "reason": "restaurant_declined", "payment": "refund_pending"},
+     "The restaurant couldn’t accept your order, so it was cancelled. We’re arranging your refund."),
+    ({"state": "cancelled", "reason": "other", "payment": "bogus"}, "Your order was cancelled."),
+    ({"state": "something_new"}, "Your order has an update. Check your order page for details."),
+])
+def test_render_milestones(state, expected):
+    from ordelo_wa_agent.progress import render
+
+    assert render({"order_number": "STRK-TEST-11", "collection": False, **state}) == f"STRK-TEST-11 · {expected}"

@@ -99,7 +99,7 @@ async def test_configured_image_makes_an_image_card():
 async def test_button_construction_failure_falls_back_to_one_text(monkeypatch):
     from ordelo_wa_agent import menu_card
 
-    def boom(url):
+    def boom(*args):
         raise ValueError("bad url")
 
     monkeypatch.setattr(menu_card, "_button", boom)
