@@ -84,7 +84,18 @@ class FakeWa:
         self.handlers.extend(handlers)
 
     async def send_message(self, **kwargs):
-        self.sent.append(kwargs)
+        self.sent.append(_flatten(kwargs))
+
+    async def send_image(self, **kwargs):
+        self.sent.append({**_flatten({k: v for k, v in kwargs.items() if k != "caption"}), "text": kwargs["caption"]})
+
+
+def _flatten(kwargs):
+    """A menu card is recorded as {to, text: body, url, button}; a plain text message stays {to, text}."""
+    button = kwargs.pop("buttons", None)
+    if button is not None:
+        kwargs.update(url=button.url, button=button.title)
+    return kwargs
 
 
 def build(phone_id=1001, db=None, **extra):
@@ -108,6 +119,13 @@ async def deliver(app, wa, text, **kw):
 
 def link_text(url):
     return messages.SHOPPING_LINK.format(url=url)
+
+
+def card(url, body=messages.WELCOME, to=PHONE):
+    return {"to": to, "text": body, "url": url, "button": "Open menu"}
+
+
+SALISBURY = messages.WELCOME_TOWN.format(town="Salisbury")
 
 
 # --- composition -----------------------------------------------------------------------
@@ -190,7 +208,7 @@ async def test_shopping_message_sends_the_plain_town_link_once_even_when_redeliv
     app, wa = build()
     await deliver(app, wa, "Food in Salisbury please")
     await deliver(app, wa, "Food in Salisbury please")  # provider redelivery, same id
-    assert wa.sent == [{"to": PHONE, "text": link_text(f"{BASE}/town/salisbury?via=wa")}]
+    assert wa.sent == [card(f"{BASE}/town/salisbury?via=wa", SALISBURY)]
 
 
 async def test_link_carries_nothing_about_the_sender():
@@ -198,14 +216,14 @@ async def test_link_carries_nothing_about_the_sender():
     await deliver(app, wa, "order", sender="447700900999")
     (sent,) = wa.sent
     assert sent["to"] == "447700900999"
-    assert "447700900999" not in sent["text"] and "wamid" not in sent["text"]
-    assert sent["text"] == link_text(f"{BASE}/town?via=wa")
+    assert "447700900999" not in sent["url"] + sent["text"] and "wamid" not in sent["url"]
+    assert sent == card(f"{BASE}/town?via=wa", to="447700900999")
 
 
 async def test_unknown_town_falls_back_to_the_town_chooser():
     app, wa = build()
     await deliver(app, wa, "food in Narnia")
-    assert wa.sent == [{"to": PHONE, "text": link_text(f"{BASE}/town?via=wa")}]
+    assert wa.sent == [card(f"{BASE}/town?via=wa")]
 
 
 async def test_postcode_text_gets_an_opaque_hint_never_the_postcode_in_the_url():
@@ -215,8 +233,7 @@ async def test_postcode_text_gets_an_opaque_hint_never_the_postcode_in_the_url()
     db = FakeConfigDb()
     app, wa = build(db=db)
     await deliver(app, wa, "food in Narnia SP1 1AA")
-    text = wa.sent[0]["text"]
-    url = re.search(r"https://\S+", text)[0]
+    text, url = wa.sent[0]["text"], wa.sent[0]["url"]
     token = re.fullmatch(rf"{re.escape(BASE)}/town\?via=wa&hint=([A-Za-z0-9_-]{{43}})", url)[1]
     assert "SP1" not in url and "We've filled in SP1 1AA" in text
     assert db.hints == [{"p_token_hash": hashlib.sha256(token.encode()).hexdigest(), "p_postcode": "SP1 1AA"}]
@@ -227,7 +244,7 @@ async def test_hint_store_failure_falls_back_to_the_plain_link():
     db.hint_result = False
     app, wa = build(db=db)
     await deliver(app, wa, "order SP1 1AA")
-    assert wa.sent == [{"to": PHONE, "text": link_text(f"{BASE}/town?via=wa")}]
+    assert wa.sent == [card(f"{BASE}/town?via=wa")]
 
 
 @pytest.mark.parametrize("found,expect", [("SP1 1AA", "We've filled in SP1 1AA"), (None, "couldn't find a postcode")])
@@ -252,7 +269,7 @@ async def test_every_sender_gets_the_same_link_for_the_same_town():
     app, wa = build()
     await deliver(app, wa, "order salisbury", mid="m1", sender="447700900001")
     await deliver(app, wa, "order salisbury", mid="m2", sender="447700900002")
-    assert wa.sent[0]["text"] == wa.sent[1]["text"]
+    assert wa.sent[0]["url"] == wa.sent[1]["url"] and wa.sent[0]["text"] == wa.sent[1]["text"]
 
 
 @pytest.mark.parametrize("text,reply", [
@@ -334,8 +351,9 @@ async def test_real_meta_text_update_reaches_the_handler_once(monkeypatch):
         _, status = await wa.webhook_update_handler(update=_meta_update("I'd like to order food in Salisbury", "wamid.real1"))
         assert status == 200
     send_message.assert_awaited_once()
-    assert send_message.await_args.kwargs["to"] == PHONE
-    assert send_message.await_args.kwargs["text"] == link_text(f"{BASE}/town/salisbury?via=wa")
+    sent = send_message.await_args.kwargs
+    assert sent["to"] == PHONE and sent["text"] == SALISBURY
+    assert (sent["buttons"].title, sent["buttons"].url) == ("Open menu", f"{BASE}/town/salisbury?via=wa")
 
 
 async def test_shopping_link_carries_an_entry_token_for_this_chat():
@@ -346,12 +364,12 @@ async def test_shopping_link_carries_an_entry_token_for_this_chat():
     db.entry_result = True
     app, wa = build(db=db)
     await deliver(app, wa, "order salisbury")
-    text = wa.sent[0]["text"]
-    token = re.search(rf"{re.escape(BASE)}/town/salisbury\?via=wa&entry=([A-Za-z0-9_-]{{43}})", text)[1]
-    assert PHONE not in text.split("\n")[1] and "send your order updates to this chat" in text
+    text, url = wa.sent[0]["text"], wa.sent[0]["url"]
+    token = re.fullmatch(rf"{re.escape(BASE)}/town/salisbury\?via=wa&entry=([A-Za-z0-9_-]{{43}})", url)[1]
+    assert PHONE not in url and "send your order updates to this chat" in text
     assert db.entries == [{"p_token_hash": hashlib.sha256(token.encode()).hexdigest(), "p_destination": PHONE}]
     await deliver(app, wa, "order salisbury", mid="m2")
-    assert wa.sent[1]["text"] != text  # a fresh token per link
+    assert wa.sent[1]["url"] != url  # a fresh token per link
 
 
 async def test_postcode_link_carries_both_hint_and_entry():
@@ -361,4 +379,4 @@ async def test_postcode_link_carries_both_hint_and_entry():
     db.entry_result = True
     app, wa = build(db=db)
     await deliver(app, wa, "order SP1 1AA")
-    assert re.search(r"/town\?via=wa&hint=[A-Za-z0-9_-]{43}&entry=[A-Za-z0-9_-]{43}", wa.sent[0]["text"])
+    assert re.search(r"/town\?via=wa&hint=[A-Za-z0-9_-]{43}&entry=[A-Za-z0-9_-]{43}", wa.sent[0]["url"])

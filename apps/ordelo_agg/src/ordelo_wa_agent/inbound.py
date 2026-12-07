@@ -6,6 +6,9 @@ pre-filled. The postcode never goes in the URL and is never logged.
 Chat-started updates: every shopping link also carries an opaque entry token for this chat
 (ordering/ordelo_wa_entry.sql, ordelo_wa_entry_create); the first ?via=wa checkout it leads to claims it and
 the order is subscribed to this chat by default. Without a stored entry the plain link is sent.
+S1 conversation: every shopping reply is one Ordelo menu card (menu_card.py) whose "Open menu" button carries that
+link. The card is sent without waiting for, or depending on, the conversation store: in parallel the chat's durable
+thread is started or resumed and the menu event recorded (conversation.py). A store failure never changes the reply.
 """
 
 import asyncio
@@ -17,6 +20,7 @@ from typing import Any, Callable
 from loguru import logger
 
 from ordelo_wa_agent import messages
+from ordelo_wa_agent.menu_card import send_menu_card
 from ordelo_wa_agent.intent import classify
 from ordelo_wa_agent.location import POSTCODE, postcode_for
 from ordelo_wa_agent.progress import PHONE, Progress
@@ -38,10 +42,14 @@ class _Seen:
         return True
 
 
+RECORD_TIMEOUT = 8.0
+
+
 class InboundHandler:
     def __init__(self, settings: Any, wa_client: Any, storefront: Any, progress: Progress,
-                 locate: Callable[..., Any] = postcode_for) -> None:
+                 locate: Callable[..., Any] = postcode_for, conversation: Any = None) -> None:
         self._s = settings
+        self._conversation = conversation
         self._locate = locate
         self._wa = wa_client
         self._storefront = storefront
@@ -66,39 +74,74 @@ class InboundHandler:
         text = raw[:1000] if isinstance(raw, str) else ""
         pin = getattr(message, "location", None)
         if not text and pin is not None:
-            await self._wa.send_message(to=sender, text=await self._location_reply(pin, sender))
+            await self._shopping_turn(sender, self._location_card(pin, sender))
             return
         intent = classify(text, self._s.towns)
         reply = await self._progress.reply(intent.kind, sender, text)
-        await self._wa.send_message(to=sender, text=reply or await self._reply_for(intent, sender))
+        if reply:
+            await self._wa.send_message(to=sender, text=reply)
+        elif intent.kind == "other":
+            await self._wa.send_message(to=sender, text=messages.HELP)
+        else:
+            await self._shopping_turn(sender, self._shopping_card(intent, sender))
 
-    async def _reply_for(self, intent, sender: str) -> str:
-        if intent.kind == "other":
-            return messages.HELP
+    async def _shopping_turn(self, sender: str, card: Any) -> None:
+        """Send the card and, independently, record the turn on the chat's thread; await both."""
+        await asyncio.gather(self._send_card(sender, card), self._record(sender))
+
+    async def _send_card(self, sender: str, card: Any) -> None:
+        built = await card
+        if built is None:
+            await self._wa.send_message(to=sender, text=messages.ENTRY_UNAVAILABLE)
+            return
+        body, url = built
+        await send_menu_card(self._wa, to=sender, url=url, body=body, image=await self._menu_image())
+
+    async def _record(self, sender: str) -> None:
+        if self._conversation is None:
+            return
+        try:
+            await asyncio.wait_for(self._conversation.record_menu(sender), RECORD_TIMEOUT)
+        except Exception as exc:  # the reply never depends on conversation storage
+            logger.warning("ordelo_wa: conversation record failed error_type={}", type(exc).__name__)
+
+    async def _menu_image(self) -> str | None:
+        image = getattr(self._storefront, "menu_image", None)
+        if image is None:
+            return None
+        try:
+            return await image()
+        except Exception:
+            return None
+
+    async def _shopping_card(self, intent, sender: str) -> tuple[str, str] | None:
         try:
             if intent.postcode_hint and POSTCODE.match(intent.postcode_hint):
                 hinted = await self._hinted_link(intent.postcode_hint)
                 if hinted:
                     url, note = await self._with_entry(hinted, sender)
-                    return messages.SHOPPING_LINK_HINT.format(url=url, postcode=intent.postcode_hint) + note
+                    return messages.WELCOME_HINT.format(postcode=intent.postcode_hint) + note, url
             url, note = await self._with_entry(await self._storefront.link(intent.town_hint), sender)
-            return messages.SHOPPING_LINK.format(url=url) + note
+            if intent.town_hint:
+                town = intent.town_hint.replace("-", " ").title()
+                return messages.WELCOME_TOWN.format(town=town) + note, url
+            return messages.WELCOME + note, url
         except Exception as exc:  # absent/invalid config row or database error
             logger.warning("ordelo_wa: storefront link unavailable error_type={}", type(exc).__name__)
-            return messages.ENTRY_UNAVAILABLE
+            return None
 
-    async def _location_reply(self, pin: Any, sender: str) -> str:
+    async def _location_card(self, pin: Any, sender: str) -> tuple[str, str] | None:
         try:
             postcode = await self._locate(getattr(pin, "latitude", None), getattr(pin, "longitude", None))
             hinted = await self._hinted_link(postcode) if postcode else None
             if hinted:
                 url, note = await self._with_entry(hinted, sender)
-                return messages.SHOPPING_LINK_HINT.format(url=url, postcode=postcode) + note
+                return messages.WELCOME_HINT.format(postcode=postcode) + note, url
             url, note = await self._with_entry(await self._storefront.link(None), sender)
-            return messages.LOCATION_UNKNOWN.format(url=url) + note
+            return messages.LOCATION_UNKNOWN_CARD + note, url
         except Exception as exc:
             logger.warning("ordelo_wa: location reply failed error_type={}", type(exc).__name__)
-            return messages.ENTRY_UNAVAILABLE
+            return None
 
     async def _hinted_link(self, postcode: str) -> str | None:
         """<storefront>/town?via=wa&hint=<token>, or None when the hint can't be stored (the plain link follows)."""

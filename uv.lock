@@ -776,11 +776,19 @@ name = "ordelo-wa-agent"
 version = "0.1.0"
 source = { editable = "apps/ordelo_agg" }
 dependencies = [
+    { name = "langgraph" },
+    { name = "langgraph-checkpoint-postgres" },
+    { name = "psycopg-pool" },
     { name = "restaurant-agent-runtime" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "restaurant-agent-runtime", editable = "packages/restaurant-agent-runtime" }]
+requires-dist = [
+    { name = "langgraph", specifier = "==1.0.5" },
+    { name = "langgraph-checkpoint-postgres", specifier = "==3.0.2" },
+    { name = "psycopg-pool" },
+    { name = "restaurant-agent-runtime", editable = "packages/restaurant-agent-runtime" },
+]
 
 [[package]]
 name = "orjson"

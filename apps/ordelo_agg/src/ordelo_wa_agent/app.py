@@ -1,17 +1,20 @@
 """Ordelo WhatsApp peer composition (ADR-0026). Not a restaurant: no RestaurantIdentity or factory.
 
 create_ordelo_wa_app builds one runtime: settings for the ``ordelo_wa`` namespace, ONE server-bound
-WhatsApp client, the storefront link source and the inbound handler. Routes: /healthz, /identity
+WhatsApp client, the storefront link source, the conversation store (durable thread per chat) and the inbound
+handler. The pool behind the conversation store is closed by the app lifespan. Routes: /healthz, /identity
 (sanitised), /web-chat, the delivery wakeup and the PyWa webhook.
 """
 
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from uuid import UUID
 from typing import Any, Callable
 
 from fastapi import FastAPI, Header, HTTPException, Response
 
+from ordelo_wa_agent.conversation import ConversationStore
 from ordelo_wa_agent.inbound import InboundHandler
 from ordelo_wa_agent.progress import PHONE, Progress
 from ordelo_wa_agent.settings import APP_KEY, WABA_NAMESPACE, OrdeloWaSettings, load_settings
@@ -24,6 +27,7 @@ class OrdeloWaRuntime:
     wa_client: Any
     storefront: Any
     inbound: InboundHandler
+    conversation: Any = None
 
 
 def _default_wa_factory(settings: OrdeloWaSettings, app: FastAPI) -> Any:
@@ -32,6 +36,13 @@ def _default_wa_factory(settings: OrdeloWaSettings, app: FastAPI) -> Any:
 
 def _default_storefront(settings: OrdeloWaSettings) -> Any:
     return Storefront(settings.database_client)
+
+
+def _default_conversation(settings: OrdeloWaSettings) -> Any:
+    """None without a pool (tests): the fixed replies still work, nothing is recorded."""
+    if settings.pg is None:
+        return None
+    return ConversationStore(settings.pg.get_pool)
 
 
 def _register_handlers(wa_client: Any, inbound: InboundHandler) -> None:
@@ -46,14 +57,23 @@ def create_ordelo_wa_app(
     wa_factory: Callable[[OrdeloWaSettings, FastAPI], Any] = _default_wa_factory,
     storefront_factory: Callable[[OrdeloWaSettings], Any] = _default_storefront,
     register_handlers: Callable[[Any, InboundHandler], None] = _register_handlers,
+    conversation_factory: Callable[[OrdeloWaSettings], Any] = _default_conversation,
 ) -> FastAPI:
     settings = settings_loader()
-    app = FastAPI(title="Ordelo WhatsApp peer")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        if settings.pg is not None:
+            await settings.pg.close_pool()
+
+    app = FastAPI(title="Ordelo WhatsApp peer", lifespan=lifespan)
     wa_client = wa_factory(settings, app)
     storefront = storefront_factory(settings)
     progress = Progress(settings.database_client, wa_client)
-    inbound = InboundHandler(settings, wa_client, storefront, progress)
-    app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa_client, storefront, inbound)
+    conversation = conversation_factory(settings)
+    inbound = InboundHandler(settings, wa_client, storefront, progress, conversation=conversation)
+    app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa_client, storefront, inbound, conversation)
     register_handlers(wa_client, inbound)
 
     @app.get("/healthz", include_in_schema=False)

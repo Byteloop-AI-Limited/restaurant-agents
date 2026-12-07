@@ -14,6 +14,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 
 CONFIG_KEY = "RESTAURANT_MENU_APP_URL"
+IMAGE_KEY = "ORDELO_WA_MENU_IMAGE_URL"  # optional Ordelo-owned image for the menu card; absent -> text card
 TTL_SECONDS = 5 * 60
 ENTRY_MARKER = "via=wa"
 
@@ -39,6 +40,7 @@ class Storefront:
         self._ttl = ttl
         self._clock = clock
         self._cached: tuple[str, float] | None = None
+        self._image: tuple[str | None, float] | None = None
 
     def _read(self) -> str:
         response = (self._client.table("ordelo_config").select("config_value")
@@ -52,6 +54,23 @@ class Storefront:
             return self._cached[0]
         value = await asyncio.to_thread(self._read)
         self._cached = (value, now + self._ttl)
+        return value
+
+    def _read_image(self) -> str | None:
+        response = (self._client.table("ordelo_config").select("config_value")
+                    .eq("config_key", IMAGE_KEY).limit(1).execute())
+        data = getattr(response, "data", None)
+        value = (data[0].get("config_value") if data else None) or ""
+        value = value.strip()
+        return value if urlsplit(value).scheme == "https" else None
+
+    async def menu_image(self) -> str | None:
+        """The configured https image for the menu card, or None (cached like the base URL)."""
+        now = self._clock()
+        if self._image and self._image[1] > now:
+            return self._image[0]
+        value = await asyncio.to_thread(self._read_image)
+        self._image = (value, now + self._ttl)
         return value
 
     async def link(self, town: str | None) -> str:
