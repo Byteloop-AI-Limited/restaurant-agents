@@ -36,6 +36,9 @@ scripts/run-agent.sh --app ordelo_agg   # port 3101; use another port if a resta
 
 ## Disable and roll back
 
+Full runbook (stop sends, rollback, open work, known limits, worker fencing, retention): OrdeloAgent
+`docs/ordelo-wa-operations.md`.
+
 Point the Ordelo number's webhook away from this app. Roll back with `fly deploy` of the previous image.
 For an independent progress pause, set `ordelo_config.ORDELO_WA_PROGRESS_MODE` to `off` before rolling back the peer.
 The storefront and tracking page continue serving existing orders. Keep the additive SQL and attributed Sales
