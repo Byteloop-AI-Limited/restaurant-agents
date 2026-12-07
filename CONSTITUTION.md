@@ -74,7 +74,28 @@ Create workspace members `sfcs-agent` and `bnat-agent`. Each owns:
   (isolated runtime and WhatsApp client, restaurant-prefixed route matching,
   one worker per app) applies to ELAS exactly as it does to SFCS and BNAT.
 
-No app may import the other app package.
+No app may import another app package, including a Peer Application.
+
+### Peer applications
+
+A Peer Application is a workspace member under `apps/` that is not a
+restaurant. The first one is `apps/ordelo_agg` (`ordelo-wa-agent`, module
+`ordelo_wa_agent.main:app`, WABA namespace `ordelo_wa`, app key and thread
+namespace `ORDELO_WA`); see ADR-0026.
+
+A Peer Application keeps every isolation invariant of a Restaurant
+Application: load only its requested WABA namespace and fail startup if it is
+incomplete; bind one WhatsApp client and pass that same client explicitly;
+one worker; no module-global clients; never import another application
+package. It must not have a `RestaurantIdentity`, call
+`create_restaurant_app`, construct a `RestaurantRuntime`, Operational Lookup
+Cache or `GraphAdapter`, or register restaurant handlers, rider/admin flows,
+debug/HIL routes or restaurant-prefixed routes. It composes its own small
+runtime from shared primitives.
+
+Restaurant runtimes refuse the peer namespace: restaurant debug and HIL
+routes return `404` for `ORDELO_WA-` thread ids before any graph call, and
+restaurant URL lookups and cache reset never admit `ORDELO_WA`.
 
 ### Runtime interfaces
 

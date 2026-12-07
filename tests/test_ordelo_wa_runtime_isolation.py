@@ -22,9 +22,6 @@ from tests.services.test_operational_lookup_cache import FakeDatabaseClient
 PEER_THREAD = f"ORDELO_WA-{uuid.UUID('0b5d6f0e-3c1a-4b8e-9f2d-7a6c5e4d3b21')}"
 SAME_PHONE = "447400000000"
 
-owed = pytest.mark.xfail(strict=True, reason="S0 fence owed before first ORDELO_WA write")
-
-
 class RecordingGraphAdapter(iso.FakeGraphAdapter):
     async def debug_state_by_thread(self, thread_id: str, full_state: bool = False):
         self.calls.append(("debug_state_by_thread", thread_id))
@@ -117,10 +114,9 @@ def test_same_phone_on_two_apps_keeps_clients_and_graphs_separate(build):
     assert sfcs["async_client"] is not bnat["async_client"]
 
 
-# --- fences owed: exact-ID routes must check stored ownership -----------------
+# --- S1 fences: exact-ID routes must check stored ownership -----------------
 
 
-@owed
 @pytest.mark.parametrize("path", ["/thread-hooks/debug-thread", "/thread-hooks/debug-state-by-thread"])
 def test_debug_by_thread_id_refuses_a_peer_thread(build, path):
     app, created = build(RestaurantIdentity("SFCS", "sfcs"))
@@ -130,7 +126,6 @@ def test_debug_by_thread_id_refuses_a_peer_thread(build, path):
     assert created["adapter"].calls == []
 
 
-@owed
 def test_hil_system_message_refuses_a_peer_thread_even_with_a_recipient(build):
     """The HIL route runs the restaurant graph by recipient: a peer thread id
     plus the same phone would drive the SFCS conversation instead."""
@@ -142,3 +137,11 @@ def test_hil_system_message_refuses_a_peer_thread_even_with_a_recipient(build):
         )
     assert response.status_code == 404
     assert created["adapter"].calls == []
+
+
+def test_debug_by_thread_id_still_serves_the_restaurants_own_threads(build):
+    app, created = build(RestaurantIdentity("SFCS", "sfcs"))
+    with TestClient(app) as client:
+        response = client.get("/thread-hooks/debug-thread", params={"thread_id": "SFCS-thread-1"})
+    assert response.status_code == 200
+    assert created["adapter"].calls == [("debug_state_by_thread", "SFCS-thread-1")]

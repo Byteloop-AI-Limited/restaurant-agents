@@ -387,6 +387,10 @@ def test_app_packages_do_not_import_each_other_or_global_wa_clients():
             path.read_text()
             for path in (repo_root / "apps/elas/src/elas_agent").rglob("*.py")
         ),
+        "ordelo_agg": "\n".join(
+            path.read_text()
+            for path in (repo_root / "apps/ordelo_agg/src/ordelo_wa_agent").rglob("*.py")
+        ),
     }
     core_source = "\n".join(
         path.read_text()
@@ -395,7 +399,12 @@ def test_app_packages_do_not_import_each_other_or_global_wa_clients():
         ).rglob("*.py")
     )
 
-    package_names = {"sfcs": "sfcs_agent", "bnat": "bnat_agent", "elas": "elas_agent"}
+    package_names = {
+        "sfcs": "sfcs_agent",
+        "bnat": "bnat_agent",
+        "elas": "elas_agent",
+        "ordelo_agg": "ordelo_wa_agent",
+    }
     for app, source in app_sources.items():
         for other_app, package_name in package_names.items():
             if other_app == app:
