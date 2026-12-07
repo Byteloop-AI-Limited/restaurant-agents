@@ -1,286 +1,363 @@
-"""S1 conversation: the Ordelo menu card and the chat's durable thread.
-
-Unit part (always runs): the card is one native URL button, sent without waiting for conversation storage; storage
-failure, a paused allocator or a provider error never changes or repeats the reply; commands never record.
-
-Database part (runs when ORDELO_TEST_DB_URI points at a LOCAL throwaway Postgres, as for OrdeloAgent tests/sql):
-the real ordelo_wa_threads.sql and the real pinned AsyncPostgresSaver tables. A fresh store instance resumes the
-same thread; every valid sender length gets its own thread; the checkpoint holds only safe menu events.
-"""
+"""Exercise the real peer graph with scripted models, fake claim RPCs and offline WhatsApp."""
 
 import asyncio
-import os
-from pathlib import Path
-from urllib.parse import urlparse
+import hashlib
+import time
+import warnings
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
-from ordelo_wa_agent import messages
-from ordelo_wa_agent.conversation import MAX_TURNS, ConversationStore, Turn
+from ordelo_wa_agent.graph import RunContext, display_name
+from ordelo_wa_agent.progress import STOP_ALL
 
-from test_app import BASE, PHONE, FakeConfigDb, FakeWa, card, deliver, make_settings, values
-from ordelo_wa_agent.app import create_ordelo_wa_app
+from test_app import BASE, PHONE, FakeConfigDb, FakeModel, build, call, deliver, runner
 
-
-class FakeStore:
-    def __init__(self, *, block: asyncio.Event | None = None, fail: bool = False):
-        self.calls, self._block, self._fail = [], block, fail
-
-    async def record_menu(self, sender):
-        self.calls.append(sender)
-        if self._block is not None:
-            await self._block.wait()
-        if self._fail:
-            raise RuntimeError("pool down")
-        return Turn("created", "ORDELO_WA-00000000-0000-4000-8000-000000000000")
+ORDER = "BNAT-ABCD-12"
+OTHER = "447700900999"
 
 
-def build_with(store, db=None):
-    holder = {}
+class ClaimDb(FakeConfigDb):
+    def __init__(self):
+        super().__init__()
+        self.claims = {}
+        self.finished = []
+        self.requests = []
+        self.status = []
+        self.details = {}
+        self.entry_result = True
 
-    def wa_factory(settings, app):
-        holder["wa"] = FakeWa("inbox")
-        return holder["wa"]
+    def rpc(self, name, args):
+        self.requests.append((name, args))
+        ticket = args.get("p_ticket")
+        if name == "ordelo_wa_order_event_claim":
+            result = self.claims.pop(ticket, {"result": "missing"})
+        elif name == "ordelo_wa_order_event_finish":
+            self.finished.append(args)
+            result = None
+        elif name == "ordelo_wa_status":
+            result = self.status
+        elif name in {"ordelo_wa_rich_claim", "ordelo_wa_handover_claim", "ordelo_wa_private_link_claim"}:
+            result = self.details.get((name, ticket))
+        else:
+            return super().rpc(name, args)
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=result))
 
-    app = create_ordelo_wa_app(settings_loader=lambda: make_settings(values(1001), db), wa_factory=wa_factory,
-                               conversation_factory=lambda s: store)
-    return app, holder["wa"]
+
+async def state(app, sender=PHONE):
+    graph = runner(app)
+    return await graph.snapshot(await graph.threads.current(sender))
 
 
-async def test_hi_sends_the_card_before_a_paused_allocator_finishes():
-    gate = asyncio.Event()
-    store = FakeStore(block=gate)
-    app, wa = build_with(store)
-    task = asyncio.create_task(deliver(app, wa, "hi"))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    assert wa.sent == [card(f"{BASE}/town?via=wa")] and store.calls == [PHONE] and not task.done()
-    gate.set()
-    await task
+def event(db, thread_id, version, *, sender=PHONE, update_due=False, name="preparing"):
+    ticket = str(uuid4())
+    db.claims[ticket] = {
+        "result": "claimed", "ticket": ticket, "subscription_id": str(uuid4()),
+        "order_number": ORDER, "chat_thread_id": thread_id, "version": version,
+        "milestone": {"state": name}, "destination": sender, "update_due": update_due,
+        "events": [{"id": 1, "event_key": "restaurant_accepted", "created_at": "2026-12-07T20:00:00Z"}],
+    }
+    return ticket
+
+
+def wake(app, ticket):
+    with TestClient(app) as client:
+        assert client.post("/order-event-wake", headers={"X-Ordelo-Event": ticket}).status_code == 204
+
+
+async def test_named_first_message_answers_question_and_registers_entry_on_chat_thread():
+    lookup = SimpleNamespace(read=AsyncMock(return_value={"towns": [{"display_name": "Bromley"}]}))
+    model = FakeModel(call("list_towns"), call("send_welcome_message", answer="Yes, we cover Bromley."))
+    db = ClaimDb()
+    app, wa = build(db=db, model=model, discovery=lookup)
+    await deliver(app, wa, "Do you cover Bromley?")
+    await deliver(app, wa, "Do you cover Bromley?")
+    sent, = wa.sent
+    assert sent["text"].startswith("Hi, Priya! Welcome to Ordelo.")
+    assert "Yes, we cover Bromley." in sent["text"]
+    token = sent["url"].removeprefix(f"{BASE}/town?via=wa&entry=")
+    assert len(token) == 43 and sent["button"] == "Open menu"
+    assert db.entries == [{"p_token_hash": hashlib.sha256(token.encode()).hexdigest(),
+                           "p_destination": PHONE, "p_chat_thread_id": await runner(app).threads.current(PHONE)}]
+    observed = await state(app)
+    assert any(isinstance(msg, HumanMessage) and msg.content == "Do you cover Bromley?" for msg in observed["messages"])
+    assert any(msg.content == "Call tool send_welcome_message" for msg in observed["messages"])
+    assert observed["wa_name"] == "Priya" and observed["welcomed"]
+    assert any(isinstance(msg, ToolMessage) and "Bromley" in msg.content for msg in model.inputs[1])
+
+
+async def test_hours_tool_feeds_model_for_follow_up():
+    discovery = SimpleNamespace(read=AsyncMock(return_value={"open_at": "17:30"}))
+    model = FakeModel(call("send_welcome_message"), call("opening_hours", restaurant="BNAT", local_date="2026-12-08"),
+                      call("send_options", text="BNAT opens at 5:30 pm tomorrow.", options=["Open menu"]))
+    app, wa = build(model=model, discovery=discovery)
+    await deliver(app, wa, "Hi")
+    await deliver(app, wa, "What time does BNAT open tomorrow?", mid="w2")
+    assert discovery.read.await_args.args[0].operation == "opening_hours"
+    assert discovery.read.await_args.args[0].rest_ref == "BNAT"
+    assert discovery.read.await_args.args[0].local_date.isoformat() == "2026-12-08"
+    assert any(isinstance(msg, ToolMessage) and "17:30" in msg.content for msg in model.inputs[-1])
+    assert wa.sent[-1]["text"] == "BNAT opens at 5:30 pm tomorrow."
+
+
+async def test_order_event_without_send_is_seen_by_next_turn():
+    model = FakeModel(call("send_welcome_message"), call("send_options", text="It's preparing.", options=["Check status"]))
+    db = ClaimDb()
+    app, wa = build(db=db, model=model)
+    await deliver(app, wa, "Hi")
+    ticket = event(db, await runner(app).threads.current(PHONE), 1)
+    wake(app, ticket)
+    assert len(wa.sent) == 1 and len(model.inputs) == 1
+    assert (await state(app))["retain_thread"]
+    assert db.finished == [{"p_ticket": ticket, "p_accepted": True}]
+    await deliver(app, wa, "Any news?", mid="w2")
+    assert any(isinstance(msg, SystemMessage) and "restaurant_accepted" in msg.content for msg in model.inputs[-1])
+
+
+async def test_versions_and_cross_customer_binding():
+    db = ClaimDb()
+    app, wa = build(db=db, model=FakeModel(call("send_welcome_message"), call("send_welcome_message")))
+    await deliver(app, wa, "Hi")
+    await deliver(app, wa, "Hi", mid="other", sender=OTHER)
+    tid = await runner(app).threads.current(PHONE)
+    latest = event(db, tid, 7, update_due=True, name="delivered")
+    wake(app, latest)
+    for version in [7, 6]:
+        wake(app, event(db, tid, version, update_due=True))
+    wake(app, latest)
+    wake(app, event(db, tid, 8, sender=OTHER, update_due=True))
+    snapshot = await state(app)
+    assert snapshot["linked_orders"][ORDER]["version"] == 7 and not snapshot["retain_thread"]
+    assert not (await state(app, OTHER)).get("linked_orders")
+    assert len(wa.sent) == 3 and wa.sent[-1]["text"].endswith("Your order was delivered.")
+    assert [request["p_accepted"] for request in db.finished] == [True, False, False, False]
+
+
+async def test_model_outage_stop_waits_for_yes_and_events_still_run():
+    db = ClaimDb()
+    app, wa = build(db=db, model=FakeModel(RuntimeError("offline")))
+    await deliver(app, wa, "STOP")
+    card, = wa.sent
+    assert [button.title for button in card["buttons"]] == ["Yes", "No"]
+    assert not hasattr(db, "stops")
+    before = await state(app)
+    assert any(isinstance(msg, HumanMessage) and msg.content == "STOP" for msg in before["messages"])
+    wake(app, event(db, await runner(app).threads.current(PHONE), 1, update_due=True))
+    assert (await state(app))["retain_thread"]
+    assert "Yes or No" in wa.sent[-1]["text"]
+    yes = card["buttons"][0].callback_data
+    inbound = app.state.ordelo_wa_runtime.inbound
+    update = SimpleNamespace(id="tap", from_user=SimpleNamespace(wa_id=PHONE), data=yes,
+                             reply_to_message=SimpleNamespace(message_id="wamid.sent1"))
+    await inbound.callback(wa, update)
+    assert db.stops == ["ordelo_wa_dual_stop"] and wa.sent[-1]["text"] == STOP_ALL
+    await inbound.callback(wa, update)
+    assert db.stops == ["ordelo_wa_dual_stop"]
+
+
+async def test_no_deterministic_welcome_in_model_outage():
+    app, wa = build(model=FakeModel(RuntimeError("offline")))
+    await deliver(app, wa, "Hello")
+    assert wa.sent == []
+    assert any(msg.content == "Hello" for msg in (await state(app))["messages"])
+
+
+async def test_postcode_stays_out_of_tool_schema_and_model_input():
+    discovery = SimpleNamespace(read=AsyncMock(return_value={"status": "deliverable"}))
+    model = FakeModel(call("order_eligibility", mode="delivery", restaurant="BNAT"),
+                      call("send_welcome_message", answer="Delivery is available."))
+    app, wa = build(model=model, discovery=discovery)
+    await deliver(app, wa, "Can you deliver to SP1 1AA?")
+    assert discovery.read.await_args.kwargs == {"postcode": "SP1 1AA"}
+    assert "SP1 1AA" not in str(model.inputs)
+    assert "postcode" not in model.tools["order_eligibility"].tool_call_schema.model_fields
+    assert any("SP1 1AA" in msg.content for msg in (await state(app))["messages"])
+
+
+async def test_return_token_is_only_handed_to_its_tool():
+    model = FakeModel(call("send_welcome_message", answer="Enter the code on the Ordelo page."))
+    app, wa = build(model=model)
+    service = runner(app).services
+    service.profile_return = SimpleNamespace(claim=AsyncMock(return_value="009031"))
+    token = "J" * 43
+    await deliver(app, wa, f"Review my Ordelo saved delivery details ORDELO-RETURN-{token}")
+    service.profile_return.claim.assert_awaited_once_with(PHONE, token)
+    snapshot = await state(app)
+    assert "saved_details" not in snapshot  # one-use codes never enter graph state (ADR-0029 decision 6)
+    assert token not in str(snapshot["messages"]) + str(model.inputs)
+    assert "009031" not in str(model.inputs) and "009031" in wa.sent[0]["text"]
+
+
+async def test_details_wake_persists_to_exact_claimed_chat_without_model():
+    db = ClaimDb()
+    app, wa = build(db=db)
+    thread = (await runner(app).threads.allocate(PHONE, touch=True))["thread_id"]
+    ticket = str(uuid4())
+    claim = {"kind": "code", "chat_thread_id": thread, "destination": PHONE, "order_number": ORDER}
+    db.details["ordelo_wa_rich_claim", ticket] = claim
+    with TestClient(app) as client:
+        assert client.post("/details-wake", headers={"X-Ordelo-Details": ticket}).status_code == 204
+    snapshot = await state(app)
+    code = snapshot["private_details"][ORDER]["check_code"]
+    assert code in wa.sent[0]["text"] and len(code) == 6
+    assert not snapshot.get("messages")
+    assert hashlib.sha256(code.encode()).hexdigest() == db.requests[-1][1]["p_code_hash"]
+
+
+@pytest.mark.parametrize("ask", [True, False])
+async def test_stale_peer_route_invokes_lifecycle_tool(ask):
+    name = "capture_marketing_consent" if ask else "terminate_conversation"
+    args = {} if ask else {"reason": "Inactivity"}
+    app, wa = build(model=FakeModel(call(name, **args)))
+    graph = runner(app)
+    graph.threads.due = ask
+    thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
+    await graph.run(RunContext(PHONE, thread), persist_only=True, message=HumanMessage(content="Hi"))
+    body = {"job_run_id": str(uuid4()), "threads": [{"thread_id": thread, "recipient": PHONE},
+                                                   {"thread_id": "SFCS-1", "recipient": PHONE}]}
+    with TestClient(app) as client:
+        assert client.post("/thread-hooks/SFCS/terminate-stale-active-threads", json=body).status_code == 404
+        response = client.post("/thread-hooks/ORDELO_WA/terminate-stale-active-threads", json=body)
+        assert response.status_code == 202
+        assert response.json() == {"job_run_id": body["job_run_id"], "received_count": 2, "queued_count": 1}
+        assert client.post("/conversation-idle-wake", json=body).status_code == 404
+        assert client.post("/progress-wake").status_code == 404
+    assert (await graph.threads.current(PHONE) == thread) is ask
+    assert bool(wa.sent) is ask
+
+
+async def test_first_reply_without_welcome_call_still_sends_the_named_welcome():
+    model = FakeModel(call("send_options", text="Yes, we cover Bromley.", options=["Open menu"]))
+    app, wa = build(model=model)
+    await deliver(app, wa, "Do you cover Bromley?")
+    sent, = wa.sent
+    assert sent["text"].startswith("Hi, Priya! Welcome to Ordelo.") and "Yes, we cover Bromley." in sent["text"]
+    assert (await state(app))["welcomed"]
+
+
+async def test_welcomed_chat_never_gets_a_second_welcome():
+    model = FakeModel(call("send_welcome_message"), call("send_welcome_message", answer="again"))
+    app, wa = build(model=model)
+    await deliver(app, wa, "Hi")
+    await deliver(app, wa, "Hi again", mid="w2")
     assert len(wa.sent) == 1
 
 
-@pytest.mark.parametrize("text", ["hi", "menu", "Hi, menu please", "order salisbury", "food SP1 1AA"])
-async def test_every_shopping_reply_records_the_turn(text):
-    store = FakeStore()
-    app, wa = build_with(store)
-    await deliver(app, wa, text)
-    assert store.calls == [PHONE] and wa.sent[0]["button"] == "Open menu"
+async def test_stale_consent_failure_makes_one_attempt():
+    model = FakeModel(call("capture_marketing_consent"), call("capture_marketing_consent"))
+    app, wa = build(model=model)
+    graph = runner(app)
+    graph.threads.due = True
+    graph.threads.consent_issue = AsyncMock(return_value={"result": "no_thread"})
+    thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
+    await graph.run(RunContext(PHONE, thread), persist_only=True, message=HumanMessage(content="Hi"))
+    await graph.stale_turn(thread, PHONE, "stale")
+    assert len(model.inputs) == 1 and graph.threads.consent_issue.await_count == 1
+    assert "capture_marketing_consent" in model.inputs[0][-1].content  # the consent instruction, not terminate
 
 
-async def test_storage_failure_leaves_the_reply_unchanged():
-    app, wa = build_with(FakeStore(fail=True))
-    await deliver(app, wa, "menu")
-    assert wa.sent == [card(f"{BASE}/town?via=wa")]
+async def test_unanswered_stop_card_keeps_the_thread_open_when_stale():
+    app, wa = build(model=FakeModel(RuntimeError("offline"), call("terminate_conversation", reason="idle")))
+    await deliver(app, wa, "STOP")
+    graph = runner(app)
+    thread = await graph.threads.current(PHONE)
+    await graph.stale_turn(thread, PHONE, "stale")
+    assert await graph.threads.current(PHONE) == thread and len(wa.sent) == 1
 
 
-@pytest.mark.parametrize("text", ["STOP", "thanks", "ORDELO-INV-abcdefghijklmnop1234"])
-async def test_commands_and_help_never_touch_the_conversation(text):
-    store = FakeStore()
-    app, wa = build_with(store)
-    await deliver(app, wa, text)
-    assert store.calls == [] and "button" not in wa.sent[0]
+async def test_failed_full_stop_retry_button_keeps_the_full_scope():
+    class FailingStop(ClaimDb):
+        def rpc(self, name, args):
+            if name == "ordelo_wa_dual_stop":
+                return SimpleNamespace(execute=lambda: SimpleNamespace(data={"result": "unavailable"}))
+            return super().rpc(name, args)
+
+    app, wa = build(db=FailingStop(), model=FakeModel(RuntimeError("offline")))
+    await deliver(app, wa, "STOP")
+    update = SimpleNamespace(id="tap", from_user=SimpleNamespace(wa_id=PHONE), data=wa.sent[0]["buttons"][0].callback_data,
+                             reply_to_message=SimpleNamespace(message_id="wamid.sent1"))
+    await app.state.ordelo_wa_runtime.inbound.callback(wa, update)
+    assert [button.title for button in wa.sent[-1]["buttons"]] == ["STOP"]
 
 
-async def test_configured_image_makes_an_image_card():
-    db = FakeConfigDb({"RESTAURANT_MENU_APP_URL": BASE, "ORDELO_WA_MENU_IMAGE_URL": "https://cdn.example.test/o.png"})
-    app, wa = build_with(None, db)
-    sent = []
+class SlowClaimDb(ClaimDb):
+    """The first ticket's claim is slow, so without the A7 lock the later version would reach the chat first."""
 
-    async def send_image(**kw):
-        sent.append(kw)
+    def __init__(self):
+        super().__init__()
+        self.slow = set()
 
-    wa.send_image = send_image
-    await deliver(app, wa, "hi")
-    assert wa.sent == [] and sent[0]["image"] == "https://cdn.example.test/o.png"
-    assert sent[0]["caption"] == messages.WELCOME and sent[0]["buttons"].url == f"{BASE}/town?via=wa"
-
-
-async def test_button_construction_failure_falls_back_to_one_text(monkeypatch):
-    from ordelo_wa_agent import menu_card
-
-    def boom(*args):
-        raise ValueError("bad url")
-
-    monkeypatch.setattr(menu_card, "_button", boom)
-    app, wa = build_with(None)
-    await deliver(app, wa, "hi")
-    assert wa.sent == [{"to": PHONE, "text": f"{messages.WELCOME}\n{BASE}/town?via=wa"}]
+    def rpc(self, name, args):
+        if name == "ordelo_wa_order_event_claim" and args.get("p_ticket") in self.slow:
+            time.sleep(0.2)
+        return super().rpc(name, args)
 
 
-async def test_provider_error_is_not_retried():
-    app, wa = build_with(None)
-    calls = []
-
-    async def failing(**kw):
-        calls.append(kw)
-        raise RuntimeError("timeout after send")
-
-    wa.send_message = failing
-    with pytest.raises(RuntimeError):
-        await deliver(app, wa, "hi")
-    assert len(calls) == 1
-
-
-async def test_send_failure_still_waits_for_the_record():
-    gate = asyncio.Event()
-    store = FakeStore(block=gate)
-    app, wa = build_with(store)
-
-    async def failing(**kw):
-        raise RuntimeError("provider down")
-
-    wa.send_message = failing
-    task = asyncio.create_task(deliver(app, wa, "hi"))
-    for _ in range(20):
-        await asyncio.sleep(0)
-    assert not task.done()  # the error waits for the store
-    gate.set()
-    with pytest.raises(RuntimeError):
-        await task
+async def test_concurrent_wakes_are_processed_in_claim_order():
+    db = SlowClaimDb()
+    app, wa = build(db=db, model=FakeModel(call("send_welcome_message")))
+    await deliver(app, wa, "Hi")
+    graph = runner(app)
+    tid = await graph.threads.current(PHONE)
+    v1 = event(db, tid, 1, update_due=True, name="accepted")
+    v2 = event(db, tid, 2, update_due=True, name="preparing")
+    db.slow.add(v1)
+    progress = graph.services.progress
+    await asyncio.gather(progress.order_event(v1, graph), progress.order_event(v2, graph))
+    claims = [args["p_ticket"] for name, args in db.requests if name == "ordelo_wa_order_event_claim"]
+    assert claims == [v1, v2]
+    assert db.finished == [{"p_ticket": v1, "p_accepted": True}, {"p_ticket": v2, "p_accepted": True}]
+    assert [sent["text"].split(" · ")[1] for sent in wa.sent[1:]] == [
+        "The restaurant has accepted your order.", "The restaurant is preparing your order.",
+    ]
+    assert (await state(app))["linked_orders"][ORDER]["version"] == 2
 
 
-async def test_gate_cancelled_while_queued_leaves_no_entry():
-    from ordelo_wa_agent.conversation import _Gate
-
-    gate = _Gate()
-    async with gate("a"):
-        waiter = asyncio.create_task(gate("a").__aenter__())
-        await asyncio.sleep(0)
-        waiter.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiter
-    assert gate._locks == {}
-
-
-async def test_storefront_down_sends_the_fixed_unavailable_text_and_still_records():
-    store = FakeStore()
-    app, wa = build_with(store, FakeConfigDb({}))
-    await deliver(app, wa, "hi")
-    assert wa.sent == [{"to": PHONE, "text": messages.ENTRY_UNAVAILABLE}] and store.calls == [PHONE]
+async def test_stale_route_closes_even_with_checkpoint_retain_thread():
+    """A6: the stale job decides retention from database facts; the peer does not re-check the checkpoint."""
+    app, wa = build(model=FakeModel(call("terminate_conversation", reason="Inactivity")))
+    graph = runner(app)
+    thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
+    await graph.run(RunContext(PHONE, thread), persist_only=True, message=HumanMessage(content="Hi"),
+                    state_update_dict={"retain_thread": True})
+    await graph.stale_turn(thread, PHONE, "The chat is stale.")
+    assert await graph.threads.current(PHONE) is None
+    assert (await graph.snapshot(thread))["retain_thread"] is True
 
 
-# --- real Postgres -------------------------------------------------------------------------------------------------
-
-URI = os.environ.get("ORDELO_TEST_DB_URI")
-THREADS_SQL = Path(__file__).resolve().parents[4] / "OrdeloAgent/ordelo_datamodels/agent_threads/ordelo_wa_threads.sql"
-
-
-def _local(uri):
-    host = urlparse(uri).hostname or ""
-    return host in ("localhost", "127.0.0.1", "::1")
+@pytest.mark.parametrize("raw,usable", [
+    ("l0rna", "l0rna"), ("Sam 2", "Sam 2"), ("Ali 07700900123", None), ("Room 101", None), ("www.x", None), ("", None),
+])
+def test_display_name_allows_digits_but_not_phone_like_runs(raw, usable):
+    assert display_name(raw) == usable
 
 
-db_only = pytest.mark.skipif(not (URI and _local(URI) and THREADS_SQL.exists()),
-                             reason="needs ORDELO_TEST_DB_URI (local throwaway Postgres) and the OrdeloAgent checkout")
+def test_run_context_repr_masks_customer_identifiers():
+    context = RunContext(PHONE, "ORDELO_WA-" + str(uuid4()), postcode="SP1 1AA", token="T" * 43)
+    text = repr(context)
+    assert PHONE not in text and "SP1" not in text and "T" * 43 not in text
+    assert not any(run in text for run in [PHONE[i:i + 4] for i in range(len(PHONE) - 3)])
 
 
-@pytest.fixture
-async def pool():
-    import psycopg
-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-    from psycopg_pool import AsyncConnectionPool
-
-    async with await psycopg.AsyncConnection.connect(URI, autocommit=True) as conn:
-        await conn.execute("DROP TABLE IF EXISTS public.thread CASCADE")
-        await conn.execute("DROP TABLE IF EXISTS checkpoints, checkpoint_blobs, checkpoint_writes, checkpoint_migrations CASCADE")
-        await conn.execute("""CREATE TABLE public.thread (thread_id text PRIMARY KEY, agent text, recipient varchar(15),
-            is_active boolean, retain_thread boolean DEFAULT false, dt date DEFAULT current_date,
-            dtts timestamp DEFAULT current_timestamp, last_access_dtts timestamp DEFAULT current_timestamp)""")
-        for role in ("anon", "authenticated", "service_role"):
-            await conn.execute(f"DO $$ BEGIN CREATE ROLE {role} NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
-        await conn.execute(THREADS_SQL.read_text())
-        await AsyncPostgresSaver(conn).setup()
-    p = AsyncConnectionPool(URI, kwargs={"autocommit": True}, min_size=1, max_size=3, open=False)
-    await p.open()
-    yield p
-    await p.close()
+async def test_tool_turn_emits_no_serializer_warning():
+    discovery = SimpleNamespace(read=AsyncMock(return_value={"open_at": "17:30"}))
+    model = FakeModel(call("opening_hours", restaurant="Burger Nation", local_date="2026-12-08"),
+                      call("send_welcome_message", answer="BNAT opens at 5:30 pm."))
+    app, wa = build(model=model, discovery=discovery)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await deliver(app, wa, "What time does Burger Nation open tomorrow?")
+    assert discovery.read.await_count == 1 and wa.sent
+    assert not [w for w in caught if "Serializ" in str(w.message) or PHONE in str(w.message)]
 
 
-def _provider(p):
-    async def get():
-        return p
-    return get
-
-
-@db_only
-async def test_first_hi_creates_and_a_fresh_store_resumes_the_same_thread(pool):
-    first = await ConversationStore(_provider(pool)).record_menu(PHONE)
-    again = await ConversationStore(_provider(pool)).record_menu(PHONE)  # e.g. after a restart
-    assert first.result == "created" and again == Turn("resumed", first.thread_id)
-    state = await _state(pool, first.thread_id)
-    assert state == {"turns": [{"role": "event", "kind": "menu"}] * 2}
-
-
-@db_only
-async def test_every_valid_length_gets_an_independent_thread(pool):
-    senders = ["1" + "2" * n for n in range(6, 15)] + ["447700900123456", "447700900123999"]
-    store = ConversationStore(_provider(pool))
-    turns = [await store.record_menu(s) for s in senders]
-    assert all(t.result == "created" for t in turns) and len({t.thread_id for t in turns}) == len(senders)
-    assert [(await store.record_menu(s)).thread_id for s in senders] == [t.thread_id for t in turns]
-
-
-@db_only
-@pytest.mark.parametrize("bad", ["123456", "1234567890123456", "+447700900123"])
-async def test_invalid_sender_writes_nothing(pool, bad):
-    assert await ConversationStore(_provider(pool)).record_menu(bad) == Turn("invalid")
-    async with pool.connection() as conn:
-        assert (await (await conn.execute("SELECT count(*) FROM checkpoints")).fetchone())[0] == 0
-
-
-@db_only
-async def test_concurrent_first_messages_resolve_to_one_thread(pool):
-    a, b = ConversationStore(_provider(pool)), ConversationStore(_provider(pool))  # two processes
-    t1, t2 = await asyncio.gather(a.record_menu(PHONE), b.record_menu(PHONE))
-    assert {t1.result, t2.result} == {"created", "resumed"} and t1.thread_id == t2.thread_id
-
-
-@db_only
-async def test_history_is_bounded_and_a_closed_thread_is_never_reused(pool):
-    store = ConversationStore(_provider(pool))
-    for _ in range(MAX_TURNS + 3):
-        tid = (await store.record_menu(PHONE)).thread_id
-    assert len((await _state(pool, tid))["turns"]) == MAX_TURNS
-    assert await store.close(tid) == "closed"
-    nxt = await store.record_menu(PHONE)
-    assert nxt.result == "created" and nxt.thread_id != tid
-    assert await _state(pool, nxt.thread_id) == {"turns": [{"role": "event", "kind": "menu"}]}
-
-
-@db_only
-async def test_failed_checkpoint_write_rolls_back_the_new_thread(pool):
-    class Broken:
-        def __init__(self, conn):
-            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-            self._inner = AsyncPostgresSaver(conn)
-
-        def __getattr__(self, name):
-            if name == "aput":
-                async def boom(*a, **k):
-                    raise RuntimeError("disk full")
-                return boom
-            return getattr(self._inner, name)
-
-    with pytest.raises(RuntimeError):
-        await ConversationStore(_provider(pool), saver_factory=Broken).record_menu("447700900555")
-    async with pool.connection() as conn:
-        assert (await (await conn.execute("SELECT count(*) FROM public.thread")).fetchone())[0] == 0
-
-
-async def _state(pool, thread_id):
-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-    from ordelo_wa_agent.conversation import build_state_graph
-
-    async with pool.connection() as conn:
-        app = build_state_graph().compile(checkpointer=AsyncPostgresSaver(conn))
-        return (await app.aget_state({"configurable": {"thread_id": thread_id}})).values
-
-
-def test_state_never_carries_inbound_text_or_numbers():
-    # The only event the S1 path writes is a constant: no text, number, postcode, token or provider id.
-    import inspect
-    from ordelo_wa_agent import conversation
-
-    src = inspect.getsource(conversation.ConversationStore.record_menu)
-    assert '{"role": "event", "kind": "menu"}' in src
+def test_lookup_tools_need_no_town_for_a_known_restaurant():
+    model = FakeModel()
+    build(model=model)
+    for name in ("opening_hours", "search_menu"):
+        fields = model.tools[name].tool_call_schema.model_fields
+        assert "runtime" not in fields and not fields["town"].is_required() and "restaurant" in fields

@@ -10,11 +10,11 @@ Keys (lowercase, in the agent secret):
   ordelo_wa_towns   optional comma list of town slugs recognised as hints
   llm_model, llm_openai_api_key
                     the same LLMSettings the restaurant apps build (config/bundle.py: LLMSettings(**env_values)),
-                    used for free-text follow-ups (owner decision, 7 Dec 2026). If they cannot be read, follow-ups
-                    get the fixed menu card.
+                    used by the conversation graph (ADR-0029). If they cannot be read, customer turns fail as in SFCS
+                    (no fixed reply); STOP still gets its Yes/No card and order events still run.
 
-No shared secret and no URLs: the storefront base comes from ordelo_config (storefront.py), and the peer
-makes no backend calls for entry (owner decision, 6 December 2026).
+Shopping links and public discovery use the storefront base from ordelo_config. Signed saved-address
+commands use the separately configured OrdeloAgent origin and server-side credentials.
 """
 
 from dataclasses import dataclass, field
@@ -33,6 +33,10 @@ class OrdeloWaSettings:
     towns: tuple[str, ...] = ()
     pg: Any = field(default=None, repr=False)  # PgSetting: owns the direct-DSN pool for conversation threads
     llm: Any = field(default=None, repr=False)  # LLMSettings for follow-ups, or None (model branch disabled)
+    profile_command_origin: str = ""
+    profile_command_key_id: str = ""
+    profile_command_key: str = field(default="", repr=False)
+    profile_command_replay_key: str = field(default="", repr=False)
 
     @property
     def inbox(self) -> str:
@@ -57,10 +61,16 @@ def settings_from_values(values: Mapping[str, Any],
     raw_towns = str(values.get("ordelo_wa_towns") or "")
     towns = tuple(t.strip().lower() for t in raw_towns.split(",") if t.strip())
     llm = _llm(values)
+    profile = {
+        "profile_command_origin": str(values.get("ordelo_profile_command_origin") or ""),
+        "profile_command_key_id": str(values.get("ordelo_profile_command_current_id") or ""),
+        "profile_command_key": str(values.get("ordelo_profile_command_current_key") or ""),
+        "profile_command_replay_key": str(values.get("ordelo_profile_command_replay_key") or ""),
+    }
     if database_client is not None:
-        return OrdeloWaSettings(waba=waba, database_client=database_client(values), towns=towns, llm=llm)
+        return OrdeloWaSettings(waba=waba, database_client=database_client(values), towns=towns, llm=llm, **profile)
     pg = _pg(values)
-    return OrdeloWaSettings(waba=waba, database_client=pg.client, towns=towns, pg=pg, llm=llm)
+    return OrdeloWaSettings(waba=waba, database_client=pg.client, towns=towns, pg=pg, llm=llm, **profile)
 
 
 def _llm(values: Mapping[str, Any]) -> Any:

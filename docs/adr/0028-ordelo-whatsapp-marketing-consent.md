@@ -1,6 +1,7 @@
 # ADR-0028: Ordelo WhatsApp marketing consent and STOP
 
 - Status: Accepted
+- Partly superseded by: [ADR-0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md) (STOP via a Yes/No card; idle close via the stale-thread job)
 - Date: 2026-12-07
 - Decision owners: Restaurant platform owner and maintainers
 
@@ -86,6 +87,7 @@ current STOP path stops only order-progress subscriptions.
 - [Restaurant consent HTTP client](../../packages/restaurant-agent-runtime/src/restaurant_agent_runtime/services/ordelo_service/ordelo_service.py#L103) and [customer-hook upsert](../../../OrdeloAgent/watomation/routers/customer_hooks.py#L137)
 - [Existing PyWa button webhook fixture](../../apps/sfcs/tests/test_offline_reply.py#L72)
 - [Current peer handler registration](../../apps/ordelo_agg/src/ordelo_wa_agent/app.py#L37) and [current STOP classifier](../../apps/ordelo_agg/src/ordelo_wa_agent/intent.py#L13)
+  - Note (7 December 2026): `intent.py` was removed by [ADR-0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md); STOP now reaches the agent graph (`graph.py`), which sends a Yes/No card.
 - [Existing restaurant re-ask predicate](../../packages/restaurant-agent-runtime/src/restaurant_agent_runtime/services/ordelo_service/datamodels/cust_rest_map_pymodel.py#L100)
 - [Restaurant consent schema](../../../OrdeloAgent/ordelo_datamodels/core/cust_rest_map.sql#L35) and [current order-only STOP SQL](../../../OrdeloAgent/ordelo_datamodels/notifications/ordelo_wa_progress.sql#L253)
 - [Ordelo marketing consent plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/marketing-consent.md)

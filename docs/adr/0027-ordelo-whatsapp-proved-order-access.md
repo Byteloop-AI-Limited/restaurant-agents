@@ -1,6 +1,7 @@
 # ADR-0027: Ordelo WhatsApp proved order access
 
 - Status: Accepted
+- Partly superseded by: [ADR-0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md) (chat secrets in `AgentState`)
 - Date: 2026-12-07
 - Decision owners: Restaurant platform owner and maintainers
 

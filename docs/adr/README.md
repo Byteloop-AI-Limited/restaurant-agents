@@ -43,6 +43,7 @@ decision; add a new ADR that supersedes it.
 | [0026](0026-ordelo-whatsapp-peer-application.md) | Accepted | Ordelo WhatsApp peer application outside the restaurant factory |
 | [0027](0027-ordelo-whatsapp-proved-order-access.md) | Accepted | Ordelo WhatsApp proved order access through opaque tickets and proof RPCs |
 | [0028](0028-ordelo-whatsapp-marketing-consent.md) | Accepted | Ordelo-branded marketing consent and atomic dual STOP |
+| [0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md) | Accepted | Ordelo peer conversation follows the SFCS agent pattern (amends 0026; supersedes parts of 0027 and 0028) |
 
 ## Creating an ADR
 

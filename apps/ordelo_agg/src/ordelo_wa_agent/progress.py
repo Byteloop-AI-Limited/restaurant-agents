@@ -1,32 +1,21 @@
-"""Order-scoped progress on the peer's bound client.
+"""Order status and ticket claims owned by OrdeloAgent's ordelo_wa_progress.sql.
 
-All authority is in service-role RPCs in OrdeloAgent
-ordelo_datamodels/notifications/ordelo_wa_progress.sql and, for the S1a saved-details code
-(Progress.reply -> ordelo_wa_profile_check_claim), ordelo_datamodels/ordering/ordelo_wa_profile.sql. Public progress and
-replies are fixed and never include a private order grant, item, address, code or rider detail.
-
-Private releases (ADR-0027), only after the order-page holder typed the code this chat received:
-  Progress.details(ticket) -> ordelo_wa_rich_claim (the code, or the one-time summary), then
-    ordelo_wa_private_link_claim(ticket, sha256(token)) -> the chat's own full order-page link <storefront>/o/<token>
-    ordelo_wa_handover_claim(ticket) -> the delivery handover code, if the current dispatch is assigned or picked up
-  Progress.deliver(ticket) -> after a rider_assigned / on_its_way send, ordelo_wa_handover_claim(ticket) (the
-    assignment wake; both paths converge on one claim per dispatch).
-The raw link token exists only here, for the one send; neither the token, the link nor the code is logged.
+The peer uses ordelo_wa_status, ordelo_wa_order_event_claim/finish,
+ordelo_wa_rich_claim, ordelo_wa_private_link_claim and ordelo_wa_handover_claim; graph.py calls
+ordelo_wa_redeem_invitation, ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc.
+Only the claims supply the destination and exact linked chat thread.
 """
 
 import asyncio
 import hashlib
 import re
 import secrets
+import time
 from typing import Any
 
 from loguru import logger
 
-from ordelo_wa_agent.menu_card import send_url_card
 
-TOKEN = re.compile(r"(?:^|\s)ORDELO-INV-([A-Za-z0-9_-]{43})(?=\s|$)")
-ME_TOKEN = re.compile(r"(?:^|\s)ORDELO-ME-([A-Za-z0-9_-]{43})(?=\s|$)")
-REFERENCE = re.compile(r"\b[A-Z0-9]{4}-[A-Z]{4}-\d+\b", re.IGNORECASE)
 PHONE = re.compile(r"[1-9][0-9]{6,14}")
 
 _LABELS = {
@@ -60,14 +49,12 @@ _PAYMENT = {
 }
 
 UPDATED = "Your order has an update. Check your order page for details."
-UNAVAILABLE = "I couldn’t check order updates right now. Please try again or check your private order page."
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
 STOP_ALL = "Done. You won't get Ordelo marketing messages or order updates from this chat."
 STOP_FAILED = "Sorry, we couldn't process STOP just now. Please send STOP again in a minute."
 CODE = ("Your Ordelo code is {code}. Type it on the checkout page to use your saved details. "
         "Don't share it: Ordelo will never ask you for this code.")
-CODE_REFUSED = "This link has expired or can't be used right now. Go back to the checkout page and try again."
 DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to get your private order link "
                 "here. Don't share it: Ordelo will never ask you for this code.")
 DETAILS_ON = "Order details are on for {order}:\n{details}"
@@ -112,134 +99,118 @@ def render_details(details: dict[str, Any] | None) -> str:
 
 
 class Progress:
-    def __init__(self, db: Any, wa: Any, storefront: Any = None) -> None:
-        self._db = db
-        self._wa = wa
-        self._storefront = storefront
+    def __init__(self, db: Any, wa: Any, storefront: Any) -> None:
+        self.db, self.wa, self.storefront = db, wa, storefront
+        # A7: one app-level lock (single worker) serialises order events from claim through finish, so a later
+        # version is never processed before an earlier claimed one.
+        self._event_lock = asyncio.Lock()
 
-    async def _rpc(self, name: str, **params: Any) -> Any:
-        return await asyncio.to_thread(lambda: self._db.rpc(name, params).execute().data)
+    async def rpc(self, name: str, **params: Any) -> Any:
+        return await asyncio.to_thread(lambda: self.db.rpc(name, params).execute().data)
 
-    async def reply(self, intent: str, sender: str, text: str) -> str | None:
-        if not PHONE.fullmatch(sender):
-            return None
-        try:
-            if intent == "stop":  # bare STOP: marketing and order updates, one transaction (ordelo_wa_consent.sql)
-                try:
-                    out = await self._rpc("ordelo_wa_dual_stop", p_sender=sender)
-                except Exception as exc:
-                    logger.warning("ordelo_wa: dual stop failed error_type={}", type(exc).__name__)
-                    return STOP_FAILED
-                return STOP_ALL if (out or {}).get("result") == "stopped" else STOP_FAILED
-            if intent == "stop_updates":  # order-updates-only aliases (ADR-0028)
-                await self._rpc("ordelo_wa_stop", p_sender=sender)
-                return STOP
-            if intent == "saved_details":
-                # S1a: the code goes only to this chat, so a forged sender claim never sees it.
-                match = ME_TOKEN.search(text)
-                if not match:
-                    return CODE_REFUSED
-                code = f"{secrets.randbelow(10**6):06d}"
-                claimed = await self._rpc(
-                    "ordelo_wa_profile_check_claim",
-                    p_token_hash=hashlib.sha256(match[1].encode()).hexdigest(), p_sender=sender,
-                    p_code_hash=hashlib.sha256(code.encode()).hexdigest(),
-                )
-                return CODE.format(code=code) if claimed else CODE_REFUSED
-            if intent == "invitation":
-                match = TOKEN.search(text)
-                if not match:
-                    return "This update link has expired or already been used. Open your order page for a fresh link."
-                state = await self._rpc(
-                    "ordelo_wa_redeem_invitation",
-                    p_invite_hash=hashlib.sha256(match[1].encode()).hexdigest(), p_sender=sender,
-                )
-                if not state:
-                    return "This update link has expired or already been used. Open your order page for a fresh link."
-                return f"Updates are on. Reply STOP to turn them off.\n{render(state)}"
-            if intent == "status" or REFERENCE.search(text):
-                match = REFERENCE.search(text)
-                rows = await self._rpc("ordelo_wa_status", p_sender=sender, p_order_number=match[0].upper() if match else None)
-                if not rows:
-                    return NO_ACCESS
-                parts = [render(row) + ("\n" + render_details(row["details"]) if row.get("details") else "") for row in rows]
-                footer = ("Your address and delivery code are on your order page." if any(r.get("details") for r in rows)
-                          else "For private details, open your order page.")
-                return "\n".join(parts) + "\n" + footer
-        except Exception as exc:
-            logger.warning("ordelo_wa: progress lookup failed error_type={}", type(exc).__name__)
-            return UNAVAILABLE
-        return None
+    async def status(self, sender: str, order_number: str | None) -> dict:
+        rows = await self.rpc("ordelo_wa_status", p_sender=sender, p_order_number=order_number)
+        if not rows:
+            return {"message": NO_ACCESS}
+        return {"orders": [
+            {"order_number": row["order_number"], "progress": render(row),
+             "details": render_details(row.get("details"))}
+            for row in rows
+        ]}
 
-    async def deliver(self, ticket: str) -> None:
-        state = await self._rpc("ordelo_wa_claim", p_ticket=ticket)
-        if not state:
-            return
+    async def order_event(self, ticket: str, runner: Any) -> None:
+        async with self._event_lock:
+            handover = await self._order_event(ticket, runner)
+        if handover:
+            await self._handover(ticket, runner)
+
+    async def _order_event(self, ticket: str, runner: Any) -> bool:
+        """Claim, record, send when due and finish one ticket; True when a handover claim should follow."""
+        from langchain_core.messages import SystemMessage
+
+        from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
+        from ordelo_wa_agent.runner import THREAD_ID
+
+        claim = await self.rpc("ordelo_wa_order_event_claim", p_ticket=ticket)
+        if not claim or claim.get("result") != "claimed":
+            return False
         accepted = False
+        handover = False
+        thread_id, sender = claim["chat_thread_id"], claim["destination"]
         try:
-            await self._wa.send_message(to=state["destination"], text=render(state))
-            accepted = True
-        except Exception as exc:
-            logger.warning("ordelo_wa: provider attempt unconfirmed error_type={}", type(exc).__name__)
-        finally:
-            await self._rpc("ordelo_wa_finish", p_ticket=ticket, p_accepted=accepted)
-        logger.info("ordelo_wa: order={} provider_accepted={}", state["order_number"], accepted)
-        if state.get("state") in HANDOVER_STATES:
-            await self._handover(ticket)
-
-    async def details(self, ticket: str) -> None:
-        """S3 wake: send the code for a new check, or the one-time summary after the page verified it."""
-        code = f"{secrets.randbelow(10**6):06d}"
-        claim = await self._rpc("ordelo_wa_rich_claim", p_ticket=ticket,
-                                p_code_hash=hashlib.sha256(code.encode()).hexdigest())
-        if claim:
-            if claim.get("kind") == "code":
-                text = DETAILS_CODE.format(order=claim["order_number"], code=code)
-            else:
-                text = DETAILS_ON.format(order=claim["order_number"], details=render_details(claim.get("details")))
-            await self._send(claim, text, claim.get("kind"))
-            if claim.get("kind") == "code":
+            if not THREAD_ID.fullmatch(thread_id) or not PHONE.fullmatch(sender):
                 return
-        # A verified check (or a retry of its wake): the private link once, then the handover code if eligible.
-        await self._private_link(ticket)
-        await self._handover(ticket)
+            async with runner.locked(sender):
+                if not await runner.threads.owns_active(thread_id, sender):
+                    return
+                state = await runner.snapshot(thread_id)
+                order_number = claim["order_number"]
+                orders = dict(state.get("linked_orders") or {})
+                version = claim["version"]
+                if version <= orders.get(order_number, {}).get("version", 0):
+                    return
+                milestone = claim["milestone"]
+                orders[order_number] = order_record(order_number, milestone, version, claim["subscription_id"])
+                text = render({**milestone, "order_number": order_number})
+                event_keys = ", ".join(item["event_key"] for item in claim["events"])
+                history = f"Order event: {text}" + (f" Recorded events: {event_keys}." if event_keys else "")
+                context = RunContext(sender, thread_id)
+                await runner.run(
+                    context, message=SystemMessage(content=history), persist_only=True,
+                    state_update_dict={"linked_orders": orders, "retain_thread": retain_orders(orders)},
+                )
+                if claim["update_due"]:
+                    if (state.get("pending_stop") or {}).get("expires", 0) > time.time():
+                        text += "\nUse the Yes or No buttons on the stop request to choose whether updates continue."
+                    await runner.services.send_options(context, text, ["Check status", "Stop updates"])
+                accepted = True
+                handover = milestone.get("state") in HANDOVER_STATES
+        finally:
+            await self.rpc("ordelo_wa_order_event_finish", p_ticket=ticket, p_accepted=accepted)
+        return handover
 
-    async def _send(self, claim: dict[str, Any], text: str, kind: Any, url: str | None = None) -> None:
-        accepted = False
-        try:
-            if url:  # one URL-button card; the bearer URL is never logged
-                await send_url_card(self._wa, to=claim["destination"], url=url, body=text, title=PRIVATE_LINK_BUTTON)
-            else:
-                await self._wa.send_message(to=claim["destination"], text=text)
-            accepted = True
-        except Exception as exc:
-            logger.warning("ordelo_wa: {} send unconfirmed error_type={}", kind, type(exc).__name__)
-        logger.info("ordelo_wa: details order={} kind={} provider_accepted={}", claim["order_number"], kind, accepted)
-
-    async def _private_link(self, ticket: str) -> None:
-        if self._storefront is None:
-            return
-        try:
-            base = await self._storefront.base()  # before minting: never a grant without a link to send
-        except Exception as exc:
-            logger.warning("ordelo_wa: private link skipped, storefront unavailable error_type={}", type(exc).__name__)
-            return
-        token = secrets.token_urlsafe(32)
-        try:
-            claim = await self._rpc("ordelo_wa_private_link_claim", p_ticket=ticket,
-                                    p_token_hash=hashlib.sha256(token.encode()).hexdigest())
-        except Exception as exc:
-            logger.warning("ordelo_wa: private link claim failed error_type={}", type(exc).__name__)
-            return
+    async def details(self, ticket: str, runner: Any) -> None:
+        code = f"{secrets.randbelow(10**6):06d}"
+        claim = await self.rpc("ordelo_wa_rich_claim", p_ticket=ticket,
+                               p_code_hash=hashlib.sha256(code.encode()).hexdigest())
         if claim:
-            url = f"{base.rstrip('/')}/o/{token}"
-            await self._send(claim, PRIVATE_LINK.format(order=claim["order_number"]), "link", url=url)
-
-    async def _handover(self, ticket: str) -> None:
+            if claim["kind"] == "code":
+                await self._release(runner, claim, "check_code", code)
+                return
+            await self._release(runner, claim, "summary", render_details(claim.get("details")))
         try:
-            claim = await self._rpc("ordelo_wa_handover_claim", p_ticket=ticket)
+            base = await self.storefront.base()
         except Exception as exc:
-            logger.warning("ordelo_wa: handover claim failed error_type={}", type(exc).__name__)
+            logger.warning("ordelo_wa: private link unavailable error_type={}", type(exc).__name__)
+        else:
+            token = secrets.token_urlsafe(32)
+            claim = await self.rpc("ordelo_wa_private_link_claim", p_ticket=ticket,
+                                   p_token_hash=hashlib.sha256(token.encode()).hexdigest())
+            if claim:
+                await self._release(runner, claim, "order_page", f"{base.rstrip('/')}/o/{token}")
+        await self._handover(ticket, runner)
+
+    async def _handover(self, ticket: str, runner: Any) -> None:
+        # The claim names its chat thread (A3); _release checks it is still the destination's active thread.
+        claim = await self.rpc("ordelo_wa_handover_claim", p_ticket=ticket)
+        if (claim and re.fullmatch(r"[0-9]{1,8}", str(claim.get("code") or ""))):
+            await self._release(runner, claim, "handover_code", str(claim["code"]))
+
+    async def _release(self, runner: Any, claim: dict, kind: str, value: str) -> None:
+        from ordelo_wa_agent.graph import RunContext
+        from ordelo_wa_agent.runner import THREAD_ID
+
+        thread_id, sender = claim.get("chat_thread_id"), claim.get("destination")
+        if not THREAD_ID.fullmatch(thread_id or "") or not PHONE.fullmatch(sender or ""):
             return
-        if claim and re.fullmatch(r"[0-9]{1,8}", str(claim.get("code") or "")):
-            await self._send(claim, HANDOVER.format(order=claim["order_number"], code=claim["code"]), "handover")
+        order = claim["order_number"]
+        async with runner.locked(sender):
+            if not await runner.threads.owns_active(thread_id, sender):
+                return
+            state = await runner.snapshot(thread_id)
+            details = dict(state.get("private_details") or {})
+            details[order] = {**details.get(order, {}), kind: value}
+            await runner.run(
+                RunContext(sender, thread_id, private_kind=kind, private_order=order), persist_only=True,
+                state_update_dict={"private_details": details},
+            )
