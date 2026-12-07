@@ -59,6 +59,7 @@ CALLBACK_URL = None  # Set the callback URL for the selected app.
 # CALLBACK_URL = "https://bnat-agent.fly.dev/"
 # CALLBACK_URL = "https://sfcs-agent.fly.dev/"
 # CALLBACK_URL = "https://elas-agg.ordelo.app/"
+# CALLBACK_URL = "https://ordelo-wa-agent.fly.dev/"  # APP = "ordelo_agg"
 
 if not CALLBACK_URL:
     raise ValueError("Set CALLBACK_URL before updating the selected app's Meta callback.")

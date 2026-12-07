@@ -1,13 +1,4 @@
-"""Inbound WhatsApp messages for the Ordelo number (unsigned: sender, text and id are claims).
-
-Deterministic routing:
-  STOP -> fixed acknowledgement (S1 has no subscriptions; S5 adds scoped STOP)
-  invitation -> not available yet (S5)
-  shopping -> the plain town link (storefront.py); no backend call, nothing stored about the sender
-  other / non-text -> help text
-No graph, model, thread or restaurant handler is involved. Repeated provider deliveries of the same
-message id are dropped in-process.
-"""
+"""Route inbound shopping and order-scoped progress on the bound WhatsApp client."""
 
 from collections import OrderedDict
 from typing import Any
@@ -16,6 +7,7 @@ from loguru import logger
 
 from ordelo_wa_agent import messages
 from ordelo_wa_agent.intent import classify
+from ordelo_wa_agent.progress import PHONE, Progress
 
 
 class _Seen:
@@ -35,10 +27,11 @@ class _Seen:
 
 
 class InboundHandler:
-    def __init__(self, settings: Any, wa_client: Any, storefront: Any) -> None:
+    def __init__(self, settings: Any, wa_client: Any, storefront: Any, progress: Progress) -> None:
         self._s = settings
         self._wa = wa_client
         self._storefront = storefront
+        self._progress = progress
         self._seen = _Seen()
 
     async def __call__(self, client: Any, message: Any) -> None:
@@ -46,19 +39,22 @@ class InboundHandler:
         if client is not self._wa:
             logger.error("ordelo_wa: message arrived on a foreign client; ignored")
             return
+        inbox = getattr(getattr(message, "metadata", None), "phone_number_id", None)
+        if inbox is not None and str(inbox) != self._s.inbox:
+            return
         message_id = str(getattr(message, "id", "") or "")
         if not message_id or not self._seen.add(message_id):
             return
         sender = str(getattr(getattr(message, "from_user", None), "wa_id", "") or "")
-        text = getattr(message, "text", None)
-        intent = classify(text if isinstance(text, str) else None, self._s.towns)
-        await self._wa.send_message(to=sender, text=await self._reply_for(intent))
+        if not PHONE.fullmatch(sender):
+            return
+        raw = getattr(message, "text", None)
+        text = raw[:1000] if isinstance(raw, str) else ""
+        intent = classify(text, self._s.towns)
+        reply = await self._progress.reply(intent.kind, sender, text)
+        await self._wa.send_message(to=sender, text=reply or await self._reply_for(intent))
 
     async def _reply_for(self, intent) -> str:
-        if intent.kind == "stop":
-            return messages.STOPPED
-        if intent.kind == "invitation":
-            return messages.INVITATION_NOT_READY
         if intent.kind == "other":
             return messages.HELP
         try:

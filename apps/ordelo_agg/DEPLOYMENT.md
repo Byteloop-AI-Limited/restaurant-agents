@@ -37,4 +37,19 @@ scripts/run-agent.sh --app ordelo_agg   # port 3101; use another port if a resta
 ## Disable and roll back
 
 Point the Ordelo number's webhook away from this app. Roll back with `fly deploy` of the previous image.
-Nothing in the restaurant apps or OrdeloAgent depends on this app.
+For an independent progress pause, set `ordelo_config.ORDELO_WA_PROGRESS_MODE` to `off` before rolling back the peer.
+The storefront and tracking page continue serving existing orders. Keep the additive SQL and attributed Sales
+readers in place for committed orders.
+
+## Order progress
+
+Apply OrdeloAgent's `ordering/ordelo_wa_order.sql`, `notifications/ordelo_wa_progress.sql`, and
+`admin_dashboard/ordelo_wa_sales.sql` before activating the feature. The backend resolves
+`ordelo_config.ORDELO_WA_APP_URL`. It reads the bound public number at `GET /web-chat` and wakes a
+specific delivery at `POST /progress-wake` using a random ticket. The peer claims that ticket by service-role RPC.
+The request carries no customer data. The peer sends only progress and pickup estimates using the same
+WhatsApp client as the shopping reply. No additional environment secret is required.
+
+`ORDELO_WA_PROGRESS_MODE=test` allows only STRK with stored test payment mode and TEST3100 as the sole item.
+An absent or `off` value disables issuance, redemption, reads and sends. Use `on` only after the approved release.
+A provider acceptance is not evidence of delivery. The peer does not retry an ambiguous send.

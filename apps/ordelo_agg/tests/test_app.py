@@ -39,6 +39,11 @@ class FakeConfigDb:
         self.rows = {"RESTAURANT_MENU_APP_URL": BASE + "/"} if rows is None else rows
         self.reads = []
 
+    def rpc(self, name, args):
+        assert name == "ordelo_wa_stop"
+        assert args == {"p_sender": PHONE}
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=None))
+
     def table(self, name):
         assert name == "ordelo_config"
         return self
@@ -203,7 +208,7 @@ async def test_every_sender_gets_the_same_link_for_the_same_town():
 
 
 @pytest.mark.parametrize("text,reply", [
-    ("STOP", messages.STOPPED), ("ORDELO-INV-abcdefghijklmnop1234 updates", messages.INVITATION_NOT_READY),
+    ("STOP", messages.STOPPED), ("ORDELO-INV-abcdefghijklmnop1234 updates", "This update link has expired or already been used. Open your order page for a fresh link."),
     ("thanks", messages.HELP), (None, messages.HELP),
 ])
 async def test_non_shopping_intents_never_read_config(text, reply):

@@ -2,15 +2,18 @@
 
 create_ordelo_wa_app builds one runtime: settings for the ``ordelo_wa`` namespace, ONE server-bound
 WhatsApp client, the storefront link source and the inbound handler. Routes: /healthz, /identity
-(sanitised) and the PyWa webhook. No internal routes and no backend calls (owner decision, 6 December 2026).
+(sanitised), /web-chat, the delivery wakeup and the PyWa webhook.
 """
 
+import re
 from dataclasses import dataclass
+from uuid import UUID
 from typing import Any, Callable
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Response
 
 from ordelo_wa_agent.inbound import InboundHandler
+from ordelo_wa_agent.progress import PHONE, Progress
 from ordelo_wa_agent.settings import APP_KEY, WABA_NAMESPACE, OrdeloWaSettings, load_settings
 from ordelo_wa_agent.storefront import Storefront
 
@@ -48,7 +51,8 @@ def create_ordelo_wa_app(
     app = FastAPI(title="Ordelo WhatsApp peer")
     wa_client = wa_factory(settings, app)
     storefront = storefront_factory(settings)
-    inbound = InboundHandler(settings, wa_client, storefront)
+    progress = Progress(settings.database_client, wa_client)
+    inbound = InboundHandler(settings, wa_client, storefront, progress)
     app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa_client, storefront, inbound)
     register_handlers(wa_client, inbound)
 
@@ -59,5 +63,24 @@ def create_ordelo_wa_app(
     @app.get("/identity")
     async def identity():
         return {"app": APP_KEY, "waba_namespace": WABA_NAMESPACE}
+
+    @app.get("/web-chat")
+    async def web_chat():
+        number = getattr(app.state, "public_wa_number", None)
+        if number is None:
+            try:
+                record = await wa_client.get_business_phone_number()
+                number = re.sub(r"[^0-9]", "", record.display_phone_number or "")
+                if not PHONE.fullmatch(number):
+                    raise ValueError("Invalid phone")
+                app.state.public_wa_number = number
+            except Exception:
+                raise HTTPException(503, "WhatsApp unavailable") from None
+        return {"number": number}
+
+    @app.post("/progress-wake", include_in_schema=False, status_code=204)
+    async def progress_wake(ticket: UUID = Header(alias="X-Ordelo-Delivery")):
+        await progress.deliver(str(ticket))
+        return Response(status_code=204)
 
     return app
