@@ -41,6 +41,8 @@ decision; add a new ADR that supersedes it.
 | [0024](0024-per-brand-enquiry-rows.md) | Accepted | Per-brand enquiry rows and tool-response-only transfer guards |
 | [0025](0025-overwatch-project-cache-reset.md) | Accepted | Overwatch project cache reset and URL diagnostics |
 | [0026](0026-ordelo-whatsapp-peer-application.md) | Accepted | Ordelo WhatsApp peer application outside the restaurant factory |
+| [0027](0027-ordelo-whatsapp-proved-order-access.md) | Accepted | Ordelo WhatsApp proved order access through opaque tickets and proof RPCs |
+| [0028](0028-ordelo-whatsapp-marketing-consent.md) | Accepted | Ordelo-branded marketing consent and atomic dual STOP |
 
 ## Creating an ADR
 
