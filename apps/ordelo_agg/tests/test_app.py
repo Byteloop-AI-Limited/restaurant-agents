@@ -183,7 +183,7 @@ def test_peer_imports_no_restaurant_factory_or_app_package():
     # The only shared-runtime pieces the peer uses: WABA settings, the AWS secret loader and the Supabase client.
     assert {m for m in imported if m.startswith("restaurant_agent_runtime")} <= {
         "restaurant_agent_runtime.config.waba_setting", "restaurant_agent_runtime.utils.aws_setting",
-        "restaurant_agent_runtime.config.pg_setting"}
+        "restaurant_agent_runtime.config.pg_setting", "restaurant_agent_runtime.config.llm_setting"}
     # No outbound HTTP besides WhatsApp, except S6's pin lookup (postcodes.io, owner-approved 7 Dec 2026).
     users = {p.name for p in (Path(__file__).parents[1] / "src/ordelo_wa_agent").rglob("*.py") if "httpx" in p.read_text()}
     assert users <= {"location.py"}, users

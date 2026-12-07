@@ -2,6 +2,7 @@
 
 SQL: OrdeloAgent ordelo_datamodels/agent_threads/ordelo_wa_threads.sql
   ConversationStore._allocate() -> ordelo_wa_thread_for_turn(p_recipient, p_touch)
+  ConversationStore.followup()  -> ordelo_wa_thread_for_turn, then ordelo_wa_thread_current (recheck)
   ConversationStore.close()     -> ordelo_wa_thread_close(p_thread_id)
 Checkpoints: langgraph-checkpoint-postgres tables (checkpoints, checkpoint_blobs, checkpoint_writes), already on live.
 
@@ -113,6 +114,63 @@ class ConversationStore:
                     await app.ainvoke({"turns": [event]}, {"configurable": {"thread_id": turn.thread_id}})
             logger.info("ordelo_wa: conversation {} event={}", turn.result, event.get("kind"))
             return turn
+
+    async def followup(self, sender: str, question: str,
+                       respond: Callable[[list[dict]], Awaitable[str | None]]) -> str | None:
+        """One model turn, serialised for this chat. Returns the answer to send, or None for the fixed reply.
+
+        1. Short transaction: resume or create the thread (the inbound counts as activity) and read its turns and
+           latest root checkpoint id. Commit and release the connection.
+        2. ``respond(turns)`` runs with no connection held.
+        3. Short transaction: under the same lock, recheck that the thread is still the chat's active one and that
+           no newer checkpoint exists; only then append the screened question and answer. A closed, replaced or
+           advanced thread drops the answer (None), and nothing is written into a successor.
+        """
+        async with self._gate(sender):
+            pool = await self._pool_provider()
+            async with pool.connection(timeout=ACQUIRE_TIMEOUT) as conn:
+                async with conn.transaction():
+                    await self._limits(conn)
+                    turn = await self._allocate(conn, sender, touch=True)
+                    if turn.thread_id is None:
+                        return None
+                    version, turns = await self._read(conn, turn.thread_id)
+            answer = await respond(turns)
+            if answer is None:
+                return None
+            async with pool.connection(timeout=ACQUIRE_TIMEOUT) as conn:
+                async with conn.transaction():
+                    await self._limits(conn)
+                    if await self._current(conn, sender) != turn.thread_id:
+                        logger.info("ordelo_wa: conversation thread changed during the model turn; answer dropped")
+                        return None
+                    latest, _ = await self._read(conn, turn.thread_id)
+                    if latest != version:
+                        logger.info("ordelo_wa: conversation advanced during the model turn; answer dropped")
+                        return None
+                    app = self._graph.compile(checkpointer=self._saver_factory(conn))
+                    await app.ainvoke({"turns": [{"role": "user", "text": question},
+                                                 {"role": "assistant", "text": answer}]},
+                                      {"configurable": {"thread_id": turn.thread_id}})
+            logger.info("ordelo_wa: conversation {} event=exchange", turn.result)
+            return answer
+
+    async def _read(self, conn: Any, thread_id: str) -> tuple[str | None, list[dict]]:
+        app = self._graph.compile(checkpointer=self._saver_factory(conn))
+        snap = await app.aget_state({"configurable": {"thread_id": thread_id}})
+        version = (getattr(snap, "config", None) or {}).get("configurable", {}).get("checkpoint_id")
+        return version, list((snap.values or {}).get("turns") or [])
+
+    @staticmethod
+    async def _limits(conn: Any) -> None:
+        await conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+        await conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+
+    @staticmethod
+    async def _current(conn: Any, sender: str) -> str | None:
+        cur = await conn.execute("SELECT public.ordelo_wa_thread_current(%s)", (sender,))
+        out = (await cur.fetchone())[0] or {}
+        return out.get("thread_id") if out.get("result") == "active" else None
 
     async def close(self, thread_id: str) -> str:
         pool = await self._pool_provider()

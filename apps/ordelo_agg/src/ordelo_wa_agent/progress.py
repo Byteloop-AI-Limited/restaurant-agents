@@ -17,7 +17,6 @@ from loguru import logger
 TOKEN = re.compile(r"(?:^|\s)ORDELO-INV-([A-Za-z0-9_-]{43})(?=\s|$)")
 ME_TOKEN = re.compile(r"(?:^|\s)ORDELO-ME-([A-Za-z0-9_-]{43})(?=\s|$)")
 REFERENCE = re.compile(r"\b[A-Z0-9]{4}-[A-Z]{4}-\d+\b", re.IGNORECASE)
-QUESTION = re.compile(r"\b(status|where|when|ready|track|progress|address|refund|code|eta|items|rider|ordered|total|phone|details|receipt)\b", re.IGNORECASE)
 PHONE = re.compile(r"[1-9][0-9]{6,14}")
 
 _LABELS = {
@@ -104,7 +103,7 @@ class Progress:
                 if not state:
                     return "This update link has expired or already been used. Open your order page for a fresh link."
                 return f"Updates are on. Reply STOP to turn them off.\n{render(state)}"
-            if REFERENCE.search(text) or QUESTION.search(text):
+            if intent == "status" or REFERENCE.search(text):
                 match = REFERENCE.search(text)
                 rows = await self._rpc("ordelo_wa_status", p_sender=sender, p_order_number=match[0].upper() if match else None)
                 if not rows:

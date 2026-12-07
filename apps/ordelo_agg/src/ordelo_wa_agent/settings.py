@@ -8,6 +8,9 @@ Keys (lowercase, in the agent secret):
   sbase_ordelo_*    the Supabase values the restaurant apps already use: the service-key REST client (ordelo_config,
                     entry/hint/progress RPCs) and the direct DSN pool for conversation threads and checkpoints
   ordelo_wa_towns   optional comma list of town slugs recognised as hints
+  ordelo_wa_llm_model, ordelo_wa_llm_openai_api_key
+                    the peer's own model for free-text follow-ups. Both are required; without them (or with only
+                    one) follow-ups get the fixed menu card. No fallback to the restaurant llm_* keys.
 
 No shared secret and no URLs: the storefront base comes from ordelo_config (storefront.py), and the peer
 makes no backend calls for entry (owner decision, 6 December 2026).
@@ -28,6 +31,7 @@ class OrdeloWaSettings:
     database_client: Any = field(default=None, repr=False)
     towns: tuple[str, ...] = ()
     pg: Any = field(default=None, repr=False)  # PgSetting: owns the direct-DSN pool for conversation threads
+    llm: Any = field(default=None, repr=False)  # LLMSettings for follow-ups, or None (model branch disabled)
 
     @property
     def inbox(self) -> str:
@@ -51,10 +55,21 @@ def settings_from_values(values: Mapping[str, Any],
     waba = WabaBusinessSettings.for_namespace(WABA_NAMESPACE, dict(values))
     raw_towns = str(values.get("ordelo_wa_towns") or "")
     towns = tuple(t.strip().lower() for t in raw_towns.split(",") if t.strip())
+    llm = _llm(values)
     if database_client is not None:
-        return OrdeloWaSettings(waba=waba, database_client=database_client(values), towns=towns)
+        return OrdeloWaSettings(waba=waba, database_client=database_client(values), towns=towns, llm=llm)
     pg = _pg(values)
-    return OrdeloWaSettings(waba=waba, database_client=pg.client, towns=towns, pg=pg)
+    return OrdeloWaSettings(waba=waba, database_client=pg.client, towns=towns, pg=pg, llm=llm)
+
+
+def _llm(values: Mapping[str, Any]) -> Any:
+    model = str(values.get("ordelo_wa_llm_model") or "").strip()
+    key = str(values.get("ordelo_wa_llm_openai_api_key") or "").strip()
+    if not (model and key):
+        return None
+    from restaurant_agent_runtime.config.llm_setting import LLMSettings
+
+    return LLMSettings(llm_model=model, llm_openai_api_key=key)
 
 
 def load_settings() -> OrdeloWaSettings:

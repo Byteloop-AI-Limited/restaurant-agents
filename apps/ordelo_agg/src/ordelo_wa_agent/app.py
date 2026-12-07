@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from fastapi import FastAPI, Header, HTTPException, Response
 
+from ordelo_wa_agent.agent import Responder
 from ordelo_wa_agent.conversation import ConversationStore
 from ordelo_wa_agent.inbound import InboundHandler
 from ordelo_wa_agent.progress import PHONE, Progress
@@ -45,6 +46,19 @@ def _default_conversation(settings: OrdeloWaSettings) -> Any:
     return ConversationStore(settings.pg.get_pool)
 
 
+def _default_responder(settings: OrdeloWaSettings) -> Any:
+    """None without the peer's model keys: follow-ups then get the fixed card."""
+    if settings.llm is None:
+        return None
+    try:
+        return Responder(settings.llm.llm_client)
+    except Exception as exc:  # misconfiguration must not stop the fixed replies
+        from loguru import logger
+
+        logger.error("ordelo_wa: model unavailable error_type={}", type(exc).__name__)
+        return None
+
+
 def _register_handlers(wa_client: Any, inbound: InboundHandler) -> None:
     from pywa.handlers import MessageHandler
 
@@ -58,6 +72,7 @@ def create_ordelo_wa_app(
     storefront_factory: Callable[[OrdeloWaSettings], Any] = _default_storefront,
     register_handlers: Callable[[Any, InboundHandler], None] = _register_handlers,
     conversation_factory: Callable[[OrdeloWaSettings], Any] = _default_conversation,
+    responder_factory: Callable[[OrdeloWaSettings], Any] = _default_responder,
 ) -> FastAPI:
     settings = settings_loader()
 
@@ -72,7 +87,8 @@ def create_ordelo_wa_app(
     storefront = storefront_factory(settings)
     progress = Progress(settings.database_client, wa_client)
     conversation = conversation_factory(settings)
-    inbound = InboundHandler(settings, wa_client, storefront, progress, conversation=conversation)
+    inbound = InboundHandler(settings, wa_client, storefront, progress, conversation=conversation,
+                             responder=responder_factory(settings))
     app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa_client, storefront, inbound, conversation)
     register_handlers(wa_client, inbound)
 

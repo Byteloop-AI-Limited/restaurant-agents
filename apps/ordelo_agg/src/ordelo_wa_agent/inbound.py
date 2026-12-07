@@ -21,6 +21,7 @@ from loguru import logger
 
 from ordelo_wa_agent import messages
 from ordelo_wa_agent.menu_card import send_menu_card
+from ordelo_wa_agent.privacy import screen_question
 from ordelo_wa_agent.intent import classify
 from ordelo_wa_agent.location import POSTCODE, postcode_for
 from ordelo_wa_agent.progress import PHONE, Progress
@@ -43,13 +44,16 @@ class _Seen:
 
 
 RECORD_TIMEOUT = 8.0
+FOLLOWUP_TIMEOUT = 20.0
 
 
 class InboundHandler:
     def __init__(self, settings: Any, wa_client: Any, storefront: Any, progress: Progress,
-                 locate: Callable[..., Any] = postcode_for, conversation: Any = None) -> None:
+                 locate: Callable[..., Any] = postcode_for, conversation: Any = None,
+                 responder: Any = None) -> None:
         self._s = settings
         self._conversation = conversation
+        self._responder = responder
         self._locate = locate
         self._wa = wa_client
         self._storefront = storefront
@@ -82,6 +86,8 @@ class InboundHandler:
             await self._wa.send_message(to=sender, text=reply)
         elif intent.kind == "other":
             await self._wa.send_message(to=sender, text=messages.HELP)
+        elif intent.kind == "followup":
+            await self._followup_turn(sender, text, intent)
         else:
             await self._shopping_turn(sender, self._shopping_card(intent, sender))
 
@@ -90,6 +96,31 @@ class InboundHandler:
         sent, _ = await asyncio.gather(self._send_card(sender, card), self._record(sender), return_exceptions=True)
         if isinstance(sent, BaseException):  # surfaced only after the record finished: no task outlives the handler
             raise sent
+
+    async def _followup_turn(self, sender: str, text: str, intent) -> None:
+        """A genuine question: the model's screened answer on the usual card, else exactly the fixed card."""
+        question = screen_question(text)
+        if question is None or self._conversation is None or self._responder is None:
+            await self._shopping_turn(sender, self._shopping_card(intent, sender))
+            return
+        try:
+            answer = await asyncio.wait_for(
+                self._conversation.followup(sender, question, lambda turns: self._responder(sender, turns, question)),
+                FOLLOWUP_TIMEOUT,
+            )
+        except Exception as exc:
+            logger.warning("ordelo_wa: follow-up failed error_type={}", type(exc).__name__)
+            answer = None
+        if answer is None:
+            await self._shopping_turn(sender, self._shopping_card(intent, sender))
+            return
+        built = await self._shopping_card(intent, sender)
+        if built is None:
+            await self._wa.send_message(to=sender, text=messages.ENTRY_UNAVAILABLE)
+            return
+        body, url = built
+        note = messages.UPDATES_NOTE if body.endswith(messages.UPDATES_NOTE) else ""
+        await send_menu_card(self._wa, to=sender, url=url, body=answer + note, image=await self._menu_image())
 
     async def _send_card(self, sender: str, card: Any) -> None:
         built = await card
