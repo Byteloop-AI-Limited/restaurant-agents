@@ -40,6 +40,9 @@ class FakeConfigDb:
         self.reads = []
 
     def rpc(self, name, args):
+        if name == "ordelo_wa_entry_create":  # chat-started updates; off unless a test turns it on
+            self.entries = getattr(self, "entries", []) + [args]
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "entry_result", False)))
         if name == "ordelo_wa_hint_create":  # S6: a postcode hint for the storefront link
             self.hints = getattr(self, "hints", []) + [args]
             return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "hint_result", True)))
@@ -333,3 +336,29 @@ async def test_real_meta_text_update_reaches_the_handler_once(monkeypatch):
     send_message.assert_awaited_once()
     assert send_message.await_args.kwargs["to"] == PHONE
     assert send_message.await_args.kwargs["text"] == link_text(f"{BASE}/town/salisbury?via=wa")
+
+
+async def test_shopping_link_carries_an_entry_token_for_this_chat():
+    import hashlib
+    import re
+
+    db = FakeConfigDb()
+    db.entry_result = True
+    app, wa = build(db=db)
+    await deliver(app, wa, "order salisbury")
+    text = wa.sent[0]["text"]
+    token = re.search(rf"{re.escape(BASE)}/town/salisbury\?via=wa&entry=([A-Za-z0-9_-]{{43}})", text)[1]
+    assert PHONE not in text.split("\n")[1] and "send your order updates to this chat" in text
+    assert db.entries == [{"p_token_hash": hashlib.sha256(token.encode()).hexdigest(), "p_destination": PHONE}]
+    await deliver(app, wa, "order salisbury", mid="m2")
+    assert wa.sent[1]["text"] != text  # a fresh token per link
+
+
+async def test_postcode_link_carries_both_hint_and_entry():
+    import re
+
+    db = FakeConfigDb()
+    db.entry_result = True
+    app, wa = build(db=db)
+    await deliver(app, wa, "order SP1 1AA")
+    assert re.search(r"/town\?via=wa&hint=[A-Za-z0-9_-]{43}&entry=[A-Za-z0-9_-]{43}", wa.sent[0]["text"])

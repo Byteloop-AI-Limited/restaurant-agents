@@ -3,6 +3,9 @@
 S6: a postcode in the text, or a location pin (via location.postcode_for), becomes an opaque 2-hour hint
 (OrdeloAgent ordering/ordelo_wa_hint.sql, ordelo_wa_hint_create) so the storefront's postcode box opens
 pre-filled. The postcode never goes in the URL and is never logged.
+Chat-started updates: every shopping link also carries an opaque entry token for this chat
+(ordering/ordelo_wa_entry.sql, ordelo_wa_entry_create); the first ?via=wa checkout it leads to claims it and
+the order is subscribed to this chat by default. Without a stored entry the plain link is sent.
 """
 
 import asyncio
@@ -63,32 +66,36 @@ class InboundHandler:
         text = raw[:1000] if isinstance(raw, str) else ""
         pin = getattr(message, "location", None)
         if not text and pin is not None:
-            await self._wa.send_message(to=sender, text=await self._location_reply(pin))
+            await self._wa.send_message(to=sender, text=await self._location_reply(pin, sender))
             return
         intent = classify(text, self._s.towns)
         reply = await self._progress.reply(intent.kind, sender, text)
-        await self._wa.send_message(to=sender, text=reply or await self._reply_for(intent))
+        await self._wa.send_message(to=sender, text=reply or await self._reply_for(intent, sender))
 
-    async def _reply_for(self, intent) -> str:
+    async def _reply_for(self, intent, sender: str) -> str:
         if intent.kind == "other":
             return messages.HELP
         try:
             if intent.postcode_hint and POSTCODE.match(intent.postcode_hint):
                 hinted = await self._hinted_link(intent.postcode_hint)
                 if hinted:
-                    return messages.SHOPPING_LINK_HINT.format(url=hinted, postcode=intent.postcode_hint)
-            return messages.SHOPPING_LINK.format(url=await self._storefront.link(intent.town_hint))
+                    url, note = await self._with_entry(hinted, sender)
+                    return messages.SHOPPING_LINK_HINT.format(url=url, postcode=intent.postcode_hint) + note
+            url, note = await self._with_entry(await self._storefront.link(intent.town_hint), sender)
+            return messages.SHOPPING_LINK.format(url=url) + note
         except Exception as exc:  # absent/invalid config row or database error
             logger.warning("ordelo_wa: storefront link unavailable error_type={}", type(exc).__name__)
             return messages.ENTRY_UNAVAILABLE
 
-    async def _location_reply(self, pin: Any) -> str:
+    async def _location_reply(self, pin: Any, sender: str) -> str:
         try:
             postcode = await self._locate(getattr(pin, "latitude", None), getattr(pin, "longitude", None))
             hinted = await self._hinted_link(postcode) if postcode else None
             if hinted:
-                return messages.SHOPPING_LINK_HINT.format(url=hinted, postcode=postcode)
-            return messages.LOCATION_UNKNOWN.format(url=await self._storefront.link(None))
+                url, note = await self._with_entry(hinted, sender)
+                return messages.SHOPPING_LINK_HINT.format(url=url, postcode=postcode) + note
+            url, note = await self._with_entry(await self._storefront.link(None), sender)
+            return messages.LOCATION_UNKNOWN.format(url=url) + note
         except Exception as exc:
             logger.warning("ordelo_wa: location reply failed error_type={}", type(exc).__name__)
             return messages.ENTRY_UNAVAILABLE
@@ -107,3 +114,18 @@ class InboundHandler:
         if stored is not True:
             return None
         return f"{await self._storefront.link(None)}&hint={token}"
+
+    async def _with_entry(self, url: str, sender: str) -> tuple[str, str]:
+        """Add this chat's entry token so the order it leads to gets updates here; on failure, the plain link."""
+        token = secrets.token_urlsafe(32)
+        try:
+            stored = await asyncio.to_thread(lambda: self._s.database_client.rpc(
+                "ordelo_wa_entry_create",
+                {"p_token_hash": hashlib.sha256(token.encode()).hexdigest(), "p_destination": sender},
+            ).execute().data)
+        except Exception as exc:
+            logger.warning("ordelo_wa: entry link unavailable error_type={}", type(exc).__name__)
+            return url, ""
+        if stored is not True:
+            return url, ""
+        return f"{url}&entry={token}", messages.UPDATES_NOTE
