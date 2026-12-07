@@ -122,6 +122,37 @@ async def test_provider_error_is_not_retried():
     assert len(calls) == 1
 
 
+async def test_send_failure_still_waits_for_the_record():
+    gate = asyncio.Event()
+    store = FakeStore(block=gate)
+    app, wa = build_with(store)
+
+    async def failing(**kw):
+        raise RuntimeError("provider down")
+
+    wa.send_message = failing
+    task = asyncio.create_task(deliver(app, wa, "hi"))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not task.done()  # the error waits for the store
+    gate.set()
+    with pytest.raises(RuntimeError):
+        await task
+
+
+async def test_gate_cancelled_while_queued_leaves_no_entry():
+    from ordelo_wa_agent.conversation import _Gate
+
+    gate = _Gate()
+    async with gate("a"):
+        waiter = asyncio.create_task(gate("a").__aenter__())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    assert gate._locks == {}
+
+
 async def test_storefront_down_sends_the_fixed_unavailable_text_and_still_records():
     store = FakeStore()
     app, wa = build_with(store, FakeConfigDb({}))

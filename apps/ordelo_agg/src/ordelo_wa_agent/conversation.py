@@ -70,10 +70,17 @@ class _GateHold:
         lock, users = self._gate._locks.get(self._key, (asyncio.Lock(), 0))
         self._gate._locks[self._key] = (lock, users + 1)
         self._lock = lock
-        await lock.acquire()
+        try:
+            await lock.acquire()
+        except BaseException:  # cancelled while queued: give the place back
+            self._leave()
+            raise
 
     async def __aexit__(self, *exc: Any) -> None:
         self._lock.release()
+        self._leave()
+
+    def _leave(self) -> None:
         lock, users = self._gate._locks[self._key]
         if users <= 1:
             del self._gate._locks[self._key]

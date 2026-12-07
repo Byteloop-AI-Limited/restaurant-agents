@@ -28,6 +28,10 @@ This runs `fly deploy . --config apps/ordelo_agg/fly.toml --build-arg APP_PACKAG
 Point the Ordelo number's webhook at this app by hand, for this number only. Check `GET /healthz` and
 `GET /identity` (`{"app":"ORDELO_WA","waba_namespace":"ordelo_wa"}`).
 
+## Database access
+
+Since the conversation release the peer also opens a direct Postgres pool (`sbase_ordelo_db_uri`, the same `PgSetting` as the REST client) for its conversation threads and LangGraph checkpoints. The Fly app must be able to reach that DSN. Without it, the menu card still sends and only the thread record fails (logged as `conversation record failed`). Apply `OrdeloAgent ordelo_datamodels/agent_threads/ordelo_wa_threads.sql` and `thread_management/thread_recipient_width.sql` before deploying this image.
+
 ## Run locally
 
 ```bash

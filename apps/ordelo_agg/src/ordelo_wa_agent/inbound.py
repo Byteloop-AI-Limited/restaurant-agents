@@ -87,7 +87,9 @@ class InboundHandler:
 
     async def _shopping_turn(self, sender: str, card: Any) -> None:
         """Send the card and, independently, record the turn on the chat's thread; await both."""
-        await asyncio.gather(self._send_card(sender, card), self._record(sender))
+        sent, _ = await asyncio.gather(self._send_card(sender, card), self._record(sender), return_exceptions=True)
+        if isinstance(sent, BaseException):  # surfaced only after the record finished: no task outlives the handler
+            raise sent
 
     async def _send_card(self, sender: str, card: Any) -> None:
         built = await card
