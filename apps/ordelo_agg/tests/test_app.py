@@ -385,3 +385,13 @@ async def test_postcode_link_carries_both_hint_and_entry():
     app, wa = build(db=db)
     await deliver(app, wa, "order SP1 1AA")
     assert re.search(r"/town\?via=wa&hint=[A-Za-z0-9_-]{43}&entry=[A-Za-z0-9_-]{43}", wa.sent[0]["url"])
+
+
+def test_model_uses_the_same_llm_settings_as_the_restaurant_apps():
+    from restaurant_agent_runtime.config.llm_setting import LLMSettings
+
+    settings = make_settings(values(1001, llm_model="gpt-test", llm_openai_api_key="sk-test"))
+    assert isinstance(settings.llm, LLMSettings)
+    assert (settings.llm.model, settings.llm.openai_api_key) == ("gpt-test", "sk-test")
+    assert make_settings(values(1001)).llm is None  # keys absent: follow-ups use the fixed card
+    assert make_settings(values(1001, ordelo_wa_llm_model="x", ordelo_wa_llm_openai_api_key="y")).llm is None

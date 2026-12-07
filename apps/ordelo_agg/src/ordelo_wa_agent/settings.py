@@ -8,9 +8,10 @@ Keys (lowercase, in the agent secret):
   sbase_ordelo_*    the Supabase values the restaurant apps already use: the service-key REST client (ordelo_config,
                     entry/hint/progress RPCs) and the direct DSN pool for conversation threads and checkpoints
   ordelo_wa_towns   optional comma list of town slugs recognised as hints
-  ordelo_wa_llm_model, ordelo_wa_llm_openai_api_key
-                    the peer's own model for free-text follow-ups. Both are required; without them (or with only
-                    one) follow-ups get the fixed menu card. No fallback to the restaurant llm_* keys.
+  llm_model, llm_openai_api_key
+                    the same LLMSettings the restaurant apps build (config/bundle.py: LLMSettings(**env_values)),
+                    used for free-text follow-ups (owner decision, 7 Dec 2026). If they cannot be read, follow-ups
+                    get the fixed menu card.
 
 No shared secret and no URLs: the storefront base comes from ordelo_config (storefront.py), and the peer
 makes no backend calls for entry (owner decision, 6 December 2026).
@@ -63,13 +64,15 @@ def settings_from_values(values: Mapping[str, Any],
 
 
 def _llm(values: Mapping[str, Any]) -> Any:
-    model = str(values.get("ordelo_wa_llm_model") or "").strip()
-    key = str(values.get("ordelo_wa_llm_openai_api_key") or "").strip()
-    if not (model and key):
-        return None
+    """LLMSettings(**values), exactly as the restaurant apps build it; None when the keys are absent."""
+    from pydantic import ValidationError
+
     from restaurant_agent_runtime.config.llm_setting import LLMSettings
 
-    return LLMSettings(llm_model=model, llm_openai_api_key=key)
+    try:
+        return LLMSettings(**dict(values))
+    except ValidationError:
+        return None
 
 
 def load_settings() -> OrdeloWaSettings:

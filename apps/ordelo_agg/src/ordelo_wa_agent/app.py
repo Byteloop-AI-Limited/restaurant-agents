@@ -48,7 +48,7 @@ def _default_conversation(settings: OrdeloWaSettings) -> Any:
 
 
 def _default_responder(settings: OrdeloWaSettings) -> Any:
-    """None without the peer's model keys: follow-ups then get the fixed card."""
+    """None without the shared llm_* settings: follow-ups then get the fixed card."""
     if settings.llm is None:
         return None
     try:
