@@ -72,4 +72,4 @@ receives is a claim, not an identity.
 - [CONSTITUTION.md, Peer applications](../../CONSTITUTION.md#peer-applications)
 - [ADR-0003](0003-one-isolated-runtime-and-whatsapp-client-per-application.md)
 - [ADR-0022](0022-disable-webhook-signature-validation.md)
-- OrdeloAgent `plans/ordelo-whatsapp-aggregator/technical-implementation.md`
+- OrdeloAgent `plans/archive/ordelo-whatsapp-aggregator/technical-implementation.md`
