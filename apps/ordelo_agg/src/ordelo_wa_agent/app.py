@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from uuid import UUID
 from typing import Any, Callable
 
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
 
 from ordelo_wa_agent.agent import Responder
-from ordelo_wa_agent.consent import ConsentCallback, is_consent_callback
+from ordelo_wa_agent.consent import ConsentCallback, ConsentIssuer, is_consent_callback
+from ordelo_wa_agent.idle import IdleWake, parse_wake
 from ordelo_wa_agent.conversation import ConversationStore
 from ordelo_wa_agent.inbound import InboundHandler
 from ordelo_wa_agent.progress import PHONE, Progress
@@ -97,6 +98,9 @@ def create_ordelo_wa_app(
     app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa_client, storefront, inbound, conversation)
     consent = ConsentCallback(settings, wa_client, conversation) if conversation is not None else None
     register_handlers(wa_client, inbound, consent)
+    idle = IdleWake(settings.database_client,
+                    ConsentIssuer(wa_client, conversation) if conversation is not None else None)
+    app.state.ordelo_wa_idle = idle
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz():
@@ -124,6 +128,20 @@ def create_ordelo_wa_app(
     async def details_wake(ticket: UUID = Header(alias="X-Ordelo-Details")):
         await progress.details(str(ticket))
         return Response(status_code=204)
+
+    @app.post("/conversation-idle-wake", include_in_schema=False, status_code=202)
+    async def conversation_idle_wake(request: Request, background: BackgroundTasks):
+        """From the stale-thread job's peer branch. Ids are hints; ordelo_wa_idle_claim re-derives everything."""
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "Invalid body") from None
+        ids = parse_wake(body)
+        if ids is None:
+            raise HTTPException(400, "Invalid thread ids")
+        if ids:
+            background.add_task(idle.run, ids)
+        return {"accepted": len(ids)}
 
     @app.post("/progress-wake", include_in_schema=False, status_code=204)
     async def progress_wake(ticket: UUID = Header(alias="X-Ordelo-Delivery")):
