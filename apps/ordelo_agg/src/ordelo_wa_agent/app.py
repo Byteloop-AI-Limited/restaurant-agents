@@ -78,6 +78,11 @@ def create_ordelo_wa_app(
                 raise HTTPException(503, "WhatsApp unavailable") from None
         return {"number": number}
 
+    @app.post("/details-wake", include_in_schema=False, status_code=204)
+    async def details_wake(ticket: UUID = Header(alias="X-Ordelo-Details")):
+        await progress.details(str(ticket))
+        return Response(status_code=204)
+
     @app.post("/progress-wake", include_in_schema=False, status_code=204)
     async def progress_wake(ticket: UUID = Header(alias="X-Ordelo-Delivery")):
         await progress.deliver(str(ticket))

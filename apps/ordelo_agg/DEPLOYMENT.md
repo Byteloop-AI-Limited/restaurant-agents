@@ -40,7 +40,8 @@ Full runbook (stop sends, rollback, open work, known limits, worker fencing, ret
 `docs/ordelo-wa-operations.md`.
 
 Point the Ordelo number's webhook away from this app. Roll back with `fly deploy` of the previous image.
-For an independent progress pause, set `ordelo_config.ORDELO_WA_PROGRESS_MODE` to `off` before rolling back the peer.
+There is no config switch (owner, 7 December 2026). For an immediate pause without a deploy, use the emergency
+RPC revoke in OrdeloAgent `docs/ordelo-wa-operations.md` §3 before rolling back the peer.
 The storefront and tracking page continue serving existing orders. Keep the additive SQL and attributed Sales
 readers in place for committed orders.
 
@@ -53,6 +54,7 @@ specific delivery at `POST /progress-wake` using a random ticket. The peer claim
 The request carries no customer data. The peer sends only progress and pickup estimates using the same
 WhatsApp client as the shopping reply. No additional environment secret is required.
 
-`ORDELO_WA_PROGRESS_MODE=test` allows only STRK with stored test payment mode and TEST3100 as the sole item.
-An absent or `off` value disables issuance, redemption, reads and sends. Use `on` only after the approved release.
+Progress is live for every web order once deployed (no switch). Saved details (S1a): a message carrying
+`ORDELO-ME-<token>` from a checkout page is claimed with `ordelo_wa_profile_check_claim`, and the peer replies in that
+chat with a 6-digit code (never logged); OrdeloAgent `ordering/ordelo_wa_profile.sql` owns the rules and limits.
 A provider acceptance is not evidence of delivery. The peer does not retry an ambiguous send.

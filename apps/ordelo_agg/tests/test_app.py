@@ -40,6 +40,9 @@ class FakeConfigDb:
         self.reads = []
 
     def rpc(self, name, args):
+        if name == "ordelo_wa_hint_create":  # S6: a postcode hint for the storefront link
+            self.hints = getattr(self, "hints", []) + [args]
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "hint_result", True)))
         assert name == "ordelo_wa_stop"
         assert args == {"p_sender": PHONE}
         return SimpleNamespace(execute=lambda: SimpleNamespace(data=None))
@@ -160,7 +163,9 @@ def test_peer_imports_no_restaurant_factory_or_app_package():
     assert {m for m in imported if m.startswith("restaurant_agent_runtime")} <= {
         "restaurant_agent_runtime.config.waba_setting", "restaurant_agent_runtime.utils.aws_setting",
         "restaurant_agent_runtime.config.pg_setting"}
-    assert "httpx" not in imported  # no outbound HTTP besides WhatsApp
+    # No outbound HTTP besides WhatsApp, except S6's pin lookup (postcodes.io, owner-approved 7 Dec 2026).
+    users = {p.name for p in (Path(__file__).parents[1] / "src/ordelo_wa_agent").rglob("*.py") if "httpx" in p.read_text()}
+    assert users <= {"location.py"}, users
 
 
 def test_default_database_client_uses_the_service_key(monkeypatch):
@@ -194,10 +199,50 @@ async def test_link_carries_nothing_about_the_sender():
     assert sent["text"] == link_text(f"{BASE}/town?via=wa")
 
 
-async def test_unknown_town_and_postcode_fall_back_to_the_town_chooser():
+async def test_unknown_town_falls_back_to_the_town_chooser():
     app, wa = build()
-    await deliver(app, wa, "food in Narnia SP1 1AA")
+    await deliver(app, wa, "food in Narnia")
     assert wa.sent == [{"to": PHONE, "text": link_text(f"{BASE}/town?via=wa")}]
+
+
+async def test_postcode_text_gets_an_opaque_hint_never_the_postcode_in_the_url():
+    import hashlib
+    import re
+
+    db = FakeConfigDb()
+    app, wa = build(db=db)
+    await deliver(app, wa, "food in Narnia SP1 1AA")
+    text = wa.sent[0]["text"]
+    url = re.search(r"https://\S+", text)[0]
+    token = re.fullmatch(rf"{re.escape(BASE)}/town\?via=wa&hint=([A-Za-z0-9_-]{{43}})", url)[1]
+    assert "SP1" not in url and "We've filled in SP1 1AA" in text
+    assert db.hints == [{"p_token_hash": hashlib.sha256(token.encode()).hexdigest(), "p_postcode": "SP1 1AA"}]
+
+
+async def test_hint_store_failure_falls_back_to_the_plain_link():
+    db = FakeConfigDb()
+    db.hint_result = False
+    app, wa = build(db=db)
+    await deliver(app, wa, "order SP1 1AA")
+    assert wa.sent == [{"to": PHONE, "text": link_text(f"{BASE}/town?via=wa")}]
+
+
+@pytest.mark.parametrize("found,expect", [("SP1 1AA", "We've filled in SP1 1AA"), (None, "couldn't find a postcode")])
+async def test_location_pin(found, expect):
+    db = FakeConfigDb()
+    app, wa = build(db=db)
+    seen = []
+
+    async def locate(lat, lon):
+        seen.append((lat, lon))
+        return found
+
+    app.state.ordelo_wa_runtime.inbound._locate = locate
+    pin = SimpleNamespace(id="wamid.pin", from_user=SimpleNamespace(wa_id=PHONE), text=None,
+                          location=SimpleNamespace(latitude=51.07, longitude=-1.79))
+    await app.state.ordelo_wa_runtime.inbound(wa, pin)
+    assert seen == [(51.07, -1.79)] and expect in wa.sent[0]["text"]
+    assert bool(getattr(db, "hints", [])) is bool(found)
 
 
 async def test_every_sender_gets_the_same_link_for_the_same_town():
