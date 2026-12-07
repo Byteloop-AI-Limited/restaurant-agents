@@ -2,7 +2,7 @@
 set -eu
 
 usage() {
-    echo "Usage: $0 --app {bnat|sfcs|elas} [extra fly deploy args...]" >&2
+    echo "Usage: $0 --app {bnat|sfcs|elas|ordelo_agg} [extra fly deploy args...]" >&2
 }
 
 if [ "$#" -lt 2 ] || [ "$1" != "--app" ]; then
@@ -22,6 +22,9 @@ case "$app" in
         ;;
     elas)
         app_package="elas-agent"
+        ;;
+    ordelo_agg)
+        app_package="ordelo-wa-agent"
         ;;
     *)
         usage

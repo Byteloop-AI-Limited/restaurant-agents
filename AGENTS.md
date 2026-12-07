@@ -222,6 +222,19 @@ curl --fail http://127.0.0.1:8000/healthz  # SFCS
 curl --fail http://127.0.0.1:8001/healthz  # Burger Nation
 ```
 
+### Local test hosts (Cloudflare Tunnel)
+
+All services normally run locally in the Rex pane `RunServices`. Use these
+hosts for local testing and verification (tunnel config excerpt and URL
+switching: OrdeloAgent `docs/local-testing-runbook.md`):
+
+| Hostname | Local service | What runs there |
+| --- | --- | --- |
+| `https://rest-agent-test.ordelo.app` | `http://localhost:3101` | restaurant-agents app (SFCS / BNAT / ELAS) |
+| `https://elas-agg-test.ordelo.app` | `http://localhost:3101` | same 3101 process |
+| `https://rider-agent-test.ordelo.app` | `http://localhost:3100` | OrdeloAgent (`watomation/fapp_ordelo_agent.py`) |
+| `https://restaurant-test.ordelo.app` | `http://localhost:3000` | restaurant-frontend (Next.js) |
+
 Do not send real webhook, WhatsApp, payment, rider, order, or thread events from
 a local process unless the repository owner explicitly authorizes the external
 side effects and provides a safe test configuration.

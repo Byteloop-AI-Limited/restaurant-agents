@@ -178,6 +178,14 @@ cleared.
 
 ## P
 
+### Peer Application
+
+A workspace application that is not a restaurant, such as the Ordelo WhatsApp
+peer (`apps/ordelo_agg`, app key `ORDELO_WA`). It keeps the isolation rules
+of a Restaurant Application (own WABA namespace, one client, one worker, no
+cross-app imports) but has no RestaurantIdentity and never uses
+`create_restaurant_app`. See ADR-0026.
+
 ### Payment Projection
 
 `FoodOrder.payment_status`, the platform's persisted view of the external

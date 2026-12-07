@@ -6,7 +6,7 @@ envLoad() {
 }
 
 usage() {
-    echo "Usage: $0 --app {bnat|sfcs|elas}" >&2
+    echo "Usage: $0 --app {bnat|sfcs|elas|ordelo_agg}" >&2
 }
 
 if [ "$#" -ne 2 ] || [ "$1" != "--app" ]; then
@@ -26,6 +26,10 @@ case "$2" in
     elas)
         app_package="elas-agent"
         app_module="elas_agent.main:app"
+        ;;
+    ordelo_agg)
+        app_package="ordelo-wa-agent"
+        app_module="ordelo_wa_agent.main:app"
         ;;
     *)
         usage

@@ -17,6 +17,8 @@ Thread hooks router for agent thread lifecycle operations
     . debug_thread_path
     . debug_state_by_thread_path
     . hil_system_message
+    . refuse_peer_thread - 404 for the Ordelo WhatsApp peer namespace
+      (ORDELO_WA-...): restaurant runtimes never read or drive peer threads
 """
 
 # %%
@@ -38,6 +40,16 @@ from restaurant_agent_runtime.watomation.background_task_runner import run_backg
 # %% Define Dependencies and routes
 
 router = APIRouter(tags=["thread-hooks"])
+
+# Thread namespace of the Ordelo WhatsApp peer app (apps/ordelo_agg). It is not a
+# restaurant, so restaurant debug/HIL paths refuse it before any graph call.
+PEER_APP_THREAD_NAMESPACE = "ORDELO_WA"
+
+
+def refuse_peer_thread(thread_id: str) -> None:
+    if thread_id.strip().partition("-")[0].upper() == PEER_APP_THREAD_NAMESPACE:
+        raise HTTPException(status_code=404, detail="Thread not found")
+
 
 STALE_THREAD_TERMINATION_SYSTEM_MSG = (
     "Call tool `terminate_conversation` with reason - "
@@ -250,6 +262,7 @@ async def debug_state_path(
 async def debug_thread_path(
     thread_id: str, graph_adapter: GraphAdapter = Depends(get_graph_adapter)
 ):
+    refuse_peer_thread(thread_id)
     debug_stack = await graph_adapter.debug_state_by_thread(thread_id)
     return debug_stack
 
@@ -270,6 +283,7 @@ async def debug_admin_state_path(
 async def debug_state_by_thread_path(
     thread_id: str, graph_adapter: GraphAdapter = Depends(get_graph_adapter)
 ):
+    refuse_peer_thread(thread_id)
     return await graph_adapter.debug_state_by_thread(thread_id)
 
 
@@ -294,6 +308,7 @@ async def hil_system_message(
     runtime: RestaurantRuntime = Depends(get_restaurant_runtime),
     graph_adapter: GraphAdapter = Depends(get_graph_adapter),
 ):
+    refuse_peer_thread(request.thread_id)
     recipient = request.recipient
     # Handle both None and "None" string from common client errors
     if not recipient or recipient == "None":

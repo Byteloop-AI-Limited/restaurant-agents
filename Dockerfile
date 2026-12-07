@@ -17,6 +17,7 @@ COPY packages/restaurant-agent-runtime/pyproject.toml packages/restaurant-agent-
 COPY apps/sfcs/pyproject.toml apps/sfcs/pyproject.toml
 COPY apps/bnat/pyproject.toml apps/bnat/pyproject.toml
 COPY apps/elas/pyproject.toml apps/elas/pyproject.toml
+COPY apps/ordelo_agg/pyproject.toml apps/ordelo_agg/pyproject.toml
 
 RUN test -n "$APP_PACKAGE" \
     && uv sync --frozen --no-dev --package "$APP_PACKAGE" --no-install-workspace

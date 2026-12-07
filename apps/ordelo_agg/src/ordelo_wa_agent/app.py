@@ -1,0 +1,91 @@
+"""Ordelo WhatsApp peer composition (ADR-0026). Not a restaurant: no RestaurantIdentity or factory.
+
+create_ordelo_wa_app builds one runtime: settings for the ``ordelo_wa`` namespace, ONE server-bound
+WhatsApp client, the storefront link source and the inbound handler. Routes: /healthz, /identity
+(sanitised), /web-chat, the delivery wakeup and the PyWa webhook.
+"""
+
+import re
+from dataclasses import dataclass
+from uuid import UUID
+from typing import Any, Callable
+
+from fastapi import FastAPI, Header, HTTPException, Response
+
+from ordelo_wa_agent.inbound import InboundHandler
+from ordelo_wa_agent.progress import PHONE, Progress
+from ordelo_wa_agent.settings import APP_KEY, WABA_NAMESPACE, OrdeloWaSettings, load_settings
+from ordelo_wa_agent.storefront import Storefront
+
+
+@dataclass
+class OrdeloWaRuntime:
+    settings: OrdeloWaSettings
+    wa_client: Any
+    storefront: Any
+    inbound: InboundHandler
+
+
+def _default_wa_factory(settings: OrdeloWaSettings, app: FastAPI) -> Any:
+    return settings.waba.create_async_client(server=app)
+
+
+def _default_storefront(settings: OrdeloWaSettings) -> Any:
+    return Storefront(settings.database_client)
+
+
+def _register_handlers(wa_client: Any, inbound: InboundHandler) -> None:
+    from pywa.handlers import MessageHandler
+
+    wa_client.add_handlers(MessageHandler(inbound))
+
+
+def create_ordelo_wa_app(
+    *,
+    settings_loader: Callable[[], OrdeloWaSettings] = load_settings,
+    wa_factory: Callable[[OrdeloWaSettings, FastAPI], Any] = _default_wa_factory,
+    storefront_factory: Callable[[OrdeloWaSettings], Any] = _default_storefront,
+    register_handlers: Callable[[Any, InboundHandler], None] = _register_handlers,
+) -> FastAPI:
+    settings = settings_loader()
+    app = FastAPI(title="Ordelo WhatsApp peer")
+    wa_client = wa_factory(settings, app)
+    storefront = storefront_factory(settings)
+    progress = Progress(settings.database_client, wa_client)
+    inbound = InboundHandler(settings, wa_client, storefront, progress)
+    app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa_client, storefront, inbound)
+    register_handlers(wa_client, inbound)
+
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz():
+        return {"status": "ok"}
+
+    @app.get("/identity")
+    async def identity():
+        return {"app": APP_KEY, "waba_namespace": WABA_NAMESPACE}
+
+    @app.get("/web-chat")
+    async def web_chat():
+        number = getattr(app.state, "public_wa_number", None)
+        if number is None:
+            try:
+                record = await wa_client.get_business_phone_number()
+                number = re.sub(r"[^0-9]", "", record.display_phone_number or "")
+                if not PHONE.fullmatch(number):
+                    raise ValueError("Invalid phone")
+                app.state.public_wa_number = number
+            except Exception:
+                raise HTTPException(503, "WhatsApp unavailable") from None
+        return {"number": number}
+
+    @app.post("/details-wake", include_in_schema=False, status_code=204)
+    async def details_wake(ticket: UUID = Header(alias="X-Ordelo-Details")):
+        await progress.details(str(ticket))
+        return Response(status_code=204)
+
+    @app.post("/progress-wake", include_in_schema=False, status_code=204)
+    async def progress_wake(ticket: UUID = Header(alias="X-Ordelo-Delivery")):
+        await progress.deliver(str(ticket))
+        return Response(status_code=204)
+
+    return app

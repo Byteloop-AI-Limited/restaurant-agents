@@ -4,6 +4,7 @@ members = [
     "apps/sfcs",
     "apps/bnat",
     "apps/elas",
+    "apps/ordelo_agg",
 ]
 
 [tool.uv.sources]
@@ -26,11 +27,12 @@ ignore = ["F704"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["tests", "apps/sfcs/tests", "apps/bnat/tests", "apps/elas/tests"]
+testpaths = ["tests", "apps/sfcs/tests", "apps/bnat/tests", "apps/elas/tests", "apps/ordelo_agg/tests"]
 norecursedirs = ["tests/legacy_contract"]
 pythonpath = [
     "packages/restaurant-agent-runtime/src",
     "apps/sfcs/src",
     "apps/bnat/src",
     "apps/elas/src",
+    "apps/ordelo_agg/src",
 ]

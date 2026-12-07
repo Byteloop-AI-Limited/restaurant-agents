@@ -18,8 +18,10 @@ The applications remain separate entrypoints:
 
 - `sfcs_agent.main:app`
 - `bnat_agent.main:app`
+- `elas_agent.main:app`
+- `ordelo_wa_agent.main:app` (Ordelo WhatsApp peer, not a restaurant; ADR-0026)
 
 Deployment is manual and app-specific. From the workspace root, run
-`scripts/deploy-agent.sh --app {sfcs|bnat}`; see each
-`apps/<restaurant>/DEPLOYMENT.md` and `apps/<restaurant>/fly.toml` for
+`scripts/deploy-agent.sh --app {sfcs|bnat|elas|ordelo_agg}`; see each
+`apps/<app>/DEPLOYMENT.md` and `apps/<restaurant>/fly.toml` for
 details, including how to follow runtime logs.
