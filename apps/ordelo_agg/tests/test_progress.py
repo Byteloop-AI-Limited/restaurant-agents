@@ -208,6 +208,8 @@ async def test_private_link_falls_back_to_inline_text_without_logging_it(monkeyp
      "The restaurant didn’t confirm your order in time, so it was cancelled. Your payment hold has been released."),
     ({"state": "cancelled", "reason": "restaurant_declined", "payment": "refund_pending"},
      "The restaurant couldn’t accept your order, so it was cancelled. We’re arranging your refund."),
+    ({"state": "cancelled", "reason": "no_rider", "payment": "refunded"},
+     "Your order was cancelled because no rider was available. Your payment has been refunded."),
     ({"state": "cancelled", "reason": "other", "payment": "bogus"}, "Your order was cancelled."),
     ({"state": "something_new"}, "Your order has an update. Check your order page for details."),
 ])

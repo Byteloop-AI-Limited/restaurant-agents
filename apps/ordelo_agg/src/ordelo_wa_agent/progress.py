@@ -56,6 +56,7 @@ _PAYMENT = {
     "released": "Your payment hold has been released.",
     "release_pending": "We’re releasing your payment hold.",
     "refund_pending": "We’re arranging your refund.",
+    "refunded": "Your payment has been refunded.",
 }
 
 UPDATED = "Your order has an update. Check your order page for details."
