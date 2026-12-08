@@ -1,6 +1,15 @@
-"""Compose the Ordelo WA peer's bound client, LangGraph and wake routes."""
+"""Compose the Ordelo WA peer's bound client, LangGraph and wake routes.
+    . Binds one WhatsApp client and registers message, callback, selection and status handlers
+    . WhatsApp delivery statuses are logged by message_ref (a short digest), never by wamid or phone
+  Functions/Classes
+    . OrdeloWaRuntime
+    . message_ref
+    . log_message_status
+    . create_ordelo_wa_app
+"""
 
 import asyncio
+import hashlib
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -10,7 +19,7 @@ from uuid import UUID
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Response
 from loguru import logger
-from pywa.handlers import CallbackButtonHandler, CallbackSelectionHandler, MessageHandler
+from pywa.handlers import CallbackButtonHandler, CallbackSelectionHandler, MessageHandler, MessageStatusHandler
 
 from restaurant_agent_runtime.watomation.routers.thread_hooks import (
     STALE_THREAD_TERMINATION_CONCURRENCY,
@@ -43,9 +52,23 @@ def _default_wa_factory(settings: OrdeloWaSettings, app: FastAPI) -> Any:
     return settings.waba.create_async_client(server=app)
 
 
+def message_ref(message_id: Any) -> str | None:
+    """Short SHA-256 digest of a provider message id: a wamid is base64 that embeds the recipient's phone number."""
+    return hashlib.sha256(str(message_id).encode()).hexdigest()[:12] if message_id else None
+
+
+async def log_message_status(_client, status) -> None:
+    """Log WhatsApp delivery status (sent, delivered, read, failed) by message_ref digest; never the wamid or phone."""
+    error = getattr(status, "error", None)
+    logger.info(
+        "ordelo_wa: message status ref={} status={} error_code={}",
+        message_ref(getattr(status, "id", None)), str(getattr(status, "status", None)), getattr(error, "code", None),
+    )
+
+
 def _register_handlers(wa_client, inbound):
     wa_client.add_handlers(MessageHandler(inbound), CallbackButtonHandler(inbound.callback),
-                           CallbackSelectionHandler(inbound.callback))
+                           CallbackSelectionHandler(inbound.callback), MessageStatusHandler(log_message_status))
 
 
 def _default_runner(settings, services):

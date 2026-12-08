@@ -18,17 +18,24 @@ NOW = datetime(2026, 12, 7, 23, 55, tzinfo=UTC)
 
 
 @pytest.mark.parametrize("state,expected", [
-    ({"state": "waiting_for_restaurant"}, "Payment authorised. We’re waiting for the restaurant to accept your order."),
-    ({"state": "accepted"}, "The restaurant has accepted your order."),
+    ({"state": "waiting_for_restaurant"}, "Waiting for the restaurant to accept your order."),
+    ({"state": "waiting_for_restaurant", "collection": True}, "Waiting for the restaurant to accept your order."),
+    ({"state": "accepted"}, "The restaurant has accepted your order. We're assigning a rider and will keep you updated."),
+    ({"state": "accepted", "collection": True}, "The restaurant is preparing your food."),
+    ({"state": "preparing", "pickup": "18:40"}, "The restaurant is preparing your food. The rider will collect it from the restaurant at 18:40 UK time."),
+    ({"state": "preparing", "pickup": "18:40", "collection": True}, "Your order will be ready to collect at 18:40 UK time."),
     ({"state": "looking_for_rider", "pickup": "18:40"},
-     "The restaurant is preparing your order. We’re finding a rider. Restaurant pickup estimate: 18:40 UK time."),
-    ({"state": "looking_for_rider", "rider_changed": True}, "Your rider couldn’t continue, so we’re finding another rider."),
-    ({"state": "rider_assigned", "rider": 1514}, "A rider has been assigned."),
+     "The restaurant has accepted your order. We're assigning a rider and will keep you updated."),
+    ({"state": "looking_for_rider", "rider_changed": True}, "The restaurant has accepted your order. We're assigning a rider and will keep you updated."),
+    ({"state": "rider_assigned", "rider": 1514, "pickup": "18:40"},
+     "A rider has been assigned and the restaurant is preparing your food. The rider will collect it from the restaurant at 18:40 UK time."),
     ({"state": "rider_assigned", "rider": 1516, "rider_changed": True}, "A new rider has been assigned."),
-    ({"state": "on_its_way", "pickup": "18:40"}, "Your order is on its way."),
+    ({"state": "on_its_way", "pickup": "18:40"}, "Your rider has picked up your order and will be with you shortly."),
+    ({"state": "ready_for_collection", "collection": True}, "Your order is ready to collect."),
     ({"state": "delivered", "pickup": "18:40"}, "Your order was delivered."),
-    ({"state": "preparing", "pickup": "29:10"}, "The restaurant is preparing your order."),
-    ({"state": "preparing", "pickup": "18:40", "collection": None}, "The restaurant is preparing your order."),
+    ({"state": "collected", "collection": True}, "Your order was collected."),
+    ({"state": "preparing", "pickup": "29:10"}, "The restaurant is preparing your food."),
+    ({"state": "preparing", "pickup": "18:40", "collection": None}, "The restaurant is preparing your food."),
     ({"state": "cancelled", "reason": "no_rider", "payment": "release_pending"},
      "Your order was cancelled because no rider was available. We’re releasing your payment hold."),
     ({"state": "cancelled", "reason": "not_answered", "payment": "released"},
@@ -59,12 +66,13 @@ async def test_status_projects_dated_timing_and_no_private_fields():
     result = await service.status(SENDER, ORDER, now=NOW)
     service.rpc.assert_awaited_once_with("ordelo_wa_status", p_sender=SENDER, p_order_number=ORDER)
     assert "sentinel" not in json.dumps(result)
+    reply = "A rider has been assigned and the restaurant is preparing your food. The rider will collect it from the restaurant at 00:05 UK time tomorrow."
     assert result == {"orders": [{
         "order_number": ORDER,
-        "progress": f"{ORDER} · A rider has been assigned. Restaurant pickup estimate: 2026-12-08 00:05 GMT.",
+        "progress": f"{ORDER} · {reply}", "reply": reply,
         "state": "rider_assigned", "mode": "delivery",
         "timing": {
-            "placed_at": "2026-12-07 23:40 GMT", "pickup_at": "2026-12-08 00:05 GMT",
+            "placed_at": "23:40 UK time", "pickup_at": "00:05 UK time tomorrow",
             "elapsed_since_placement_minutes": 15, "minutes_until_restaurant_pickup": 10,
             "pickup_estimate_kind": "restaurant_pickup", "pickup_estimate_status": "upcoming",
             "arrival_eta_available": False,
@@ -85,12 +93,14 @@ async def test_legacy_status_preserves_summary_and_does_not_infer_pickup_date():
         "order_number": ORDER, "state": "preparing", "collection": True, "pickup": "00:05",
         "details": {"items": [{"name": "Chips", "quantity": 2}]},
     }])
-    status = f"{ORDER} · The restaurant is preparing your order. Collection estimate: 00:05 UK time."
+    reply = "Your order will be ready to collect at 00:05 UK time."
+    status = f"{ORDER} · {reply}"
     assert await service.status(SENDER, ORDER) == {
         "orders": [{"order_number": ORDER, "progress": status, "details": "2 × Chips"}],
     }
     assert await service.status(SENDER, ORDER, now=NOW) == {"orders": [{
-        "order_number": ORDER, "progress": status, "state": "preparing", "mode": "collection", "timing": {},
+        "order_number": ORDER, "progress": status, "reply": reply, "state": "preparing", "mode": "collection",
+        "timing": {},
     }]}
 
 
@@ -115,31 +125,54 @@ async def test_invalid_absolute_pickup_does_not_fall_back_to_the_same_invalid_es
         "timing": {"placed_at": "2026-12-07T23:40:00Z", "pickup_at": "2026-12-07T23:20:00Z"},
     }])
     order, = (await service.status(SENDER, ORDER, now=NOW))["orders"]
-    assert order["progress"] == f"{ORDER} · The restaurant is preparing your order."
+    assert order["progress"] == f"{ORDER} · The restaurant is preparing your food."
     assert "pickup_at" not in order["timing"]
 
 
-async def test_progress_check_status_button_is_bound_to_the_claimed_order():
+def _event_service(milestone, *, town="orpington", base="https://ordelo.example.test/", state=None):
     @asynccontextmanager
     async def locked(sender):
         assert sender == SENDER
         yield
 
-    wa = SimpleNamespace(send_message=AsyncMock())
-    service = Progress(None, wa, None)
-    service.rpc = AsyncMock(side_effect=[{
+    wa = SimpleNamespace(send_message=AsyncMock(), send_image=AsyncMock())
+    storefront = SimpleNamespace(base=AsyncMock(return_value=base))
+    service = Progress(None, wa, storefront)
+    claim = {
         "result": "claimed", "chat_thread_id": THREAD, "destination": SENDER, "version": 2,
         "order_number": ORDER, "subscription_id": "subscription", "update_due": True,
-        "milestone": {"state": "preparing", "collection": True}, "events": [],
-    }, None])
-    runner = SimpleNamespace(locked=locked, snapshot=AsyncMock(return_value={}), run=AsyncMock())
+        "milestone": milestone, "events": [], "town": town,
+    }
+    service.rpc = AsyncMock(side_effect=[claim, {"result": "not_paid"}, None])
+    runner = SimpleNamespace(locked=locked, snapshot=AsyncMock(return_value=state or {}), run=AsyncMock())
+    return service, wa, runner
+
+
+async def test_due_event_records_order_page_and_sends_plain_fallback():
+    service, wa, runner = _event_service({"state": "preparing", "collection": True, "pickup": "18:40"})
     await service.order_event("ticket", runner)
-    args = wa.send_message.await_args.kwargs
-    assert args["to"] == SENDER and args["text"].startswith(ORDER)
-    check, stop = args["buttons"]
-    assert check.title == "Check status"
-    assert json.loads(check.callback_data) == {"action": "/OrdeloCheckStatus", "order_number": ORDER}
-    assert stop.title == "Stop updates"
-    assert json.loads(stop.callback_data) == {"action": "/OrdeloOption", "label": "Stop updates"}
-    assert runner.run.await_args.kwargs["persist_only"] is True
+    url = f"https://ordelo.example.test/town/orpington/orders/{ORDER}"
+    assert runner.run.await_args_list[0].kwargs["state_update_dict"]["order_pages"] == {ORDER: url}
+    assert wa.send_message.await_args.kwargs["text"] == "Your order will be ready to collect at 18:40 UK time."
     service.rpc.assert_awaited_with("ordelo_wa_order_event_finish", p_ticket="ticket", p_accepted=True)
+
+
+@pytest.mark.parametrize("milestone, town", [
+    ({"state": "preparing"}, None), ({"state": "preparing"}, "../evil"),
+    ({"state": "awaiting_payment"}, "orpington"),
+])
+async def test_due_event_without_order_page_sends_plain_fallback(milestone, town):
+    service, wa, runner = _event_service(milestone, town=town)
+    await service.order_event("ticket", runner)
+    assert "order_pages" not in runner.run.await_args_list[0].kwargs["state_update_dict"]
+    assert "buttons" not in wa.send_message.await_args.kwargs
+    if town is None:
+        service.storefront.base.assert_not_awaited()
+
+
+async def test_a_known_order_page_is_kept():
+    known = {ORDER: "https://ordelo.example.test/town/orpington/orders/" + ORDER}
+    service, wa, runner = _event_service({"state": "accepted"}, town="salisbury", state={"order_pages": known})
+    await service.order_event("ticket", runner)
+    assert "order_pages" not in runner.run.await_args_list[0].kwargs["state_update_dict"]
+    assert "buttons" not in wa.send_message.await_args.kwargs

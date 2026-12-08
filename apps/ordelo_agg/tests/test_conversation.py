@@ -137,7 +137,7 @@ async def test_duplicate_and_older_versions_do_not_send_or_change_retention(term
     snapshot = await state(app)
     assert snapshot["linked_orders"][ORDER]["version"] == 7 and not snapshot["retain_thread"]
     assert not (await state(app, OTHER)).get("linked_orders")
-    assert len(wa.sent) == 3 and wa.sent[-1]["text"].endswith(update_text)
+    assert len(wa.sent) == 3 and wa.sent[-1]["text"] == update_text
     assert [request["p_accepted"] for request in db.finished] == [True, False, False]
 
 
@@ -183,7 +183,7 @@ async def test_postcode_stays_out_of_tool_schema_and_model_input():
 
 
 async def test_return_token_is_only_handed_to_its_tool():
-    model = FakeModel(call("send_welcome_message", answer="Enter the code on the Ordelo page."))
+    model = FakeModel()  # a token turn ends in redeem: the model is never called
     app, wa = build(model=model)
     service = runner(app).services
     service.profile_return = SimpleNamespace(claim=AsyncMock(return_value="009031"))
@@ -193,7 +193,11 @@ async def test_return_token_is_only_handed_to_its_tool():
     snapshot = await state(app)
     assert "saved_details" not in snapshot  # one-use codes never enter graph state (ADR-0029 decision 6)
     assert token not in str(snapshot["messages"]) + str(model.inputs)
-    assert "009031" not in str(model.inputs) and "009031" in wa.sent[0]["text"]
+    assert model.inputs == []
+    sent, = wa.sent  # exactly one plain message: no Open menu, no finder
+    assert sent == {"to": PHONE, "text": "Your Ordelo saved delivery details code is 009031. Enter it on the Ordelo page."}
+    assert "009031" not in str(snapshot)
+    assert snapshot["welcomed"]
 
 
 @pytest.mark.parametrize("thread_started, milestone", [(False, "preparing"), (True, "preparing"), (True, "delivered")])
@@ -328,8 +332,8 @@ async def test_concurrent_wakes_are_processed_in_claim_order():
     claims = [args["p_ticket"] for name, args in db.requests if name == "ordelo_wa_order_event_claim"]
     assert claims == [v1, v2]
     assert db.finished == [{"p_ticket": v1, "p_accepted": True}, {"p_ticket": v2, "p_accepted": True}]
-    assert [sent["text"].split(" · ")[1] for sent in wa.sent[1:]] == [
-        "The restaurant has accepted your order.", "The restaurant is preparing your order.",
+    assert [sent["text"] for sent in wa.sent[1:]] == [
+        "The restaurant has accepted your order. We're assigning a rider and will keep you updated.", "The restaurant is preparing your food.",
     ]
     assert (await state(app))["linked_orders"][ORDER]["version"] == 2
 
@@ -344,9 +348,10 @@ async def test_order_event_starts_a_thread_without_a_welcome():
     snapshot = await state(app)
     assert snapshot["welcomed"] is True and snapshot["retain_thread"] is True
     assert "wa_name" not in snapshot
-    seed, = snapshot["messages"]
-    assert isinstance(seed, SystemMessage) and f"started from an update on order {ORDER}" in seed.content
-    assert len(wa.sent) == 1 and not model.inputs
+    assert any(isinstance(seed, SystemMessage) and f"started from an update on order {ORDER}" in seed.content
+               for seed in snapshot["messages"])
+    assert len(wa.sent) == 1 and len(model.inputs) == 1
+    model.responses = iter([call("send_options", text="It's preparing.", options=["Check status"])])
     await deliver(app, wa, "Any news?")
     assert len(wa.sent) == 2 and wa.sent[-1]["text"] == "It's preparing."
 

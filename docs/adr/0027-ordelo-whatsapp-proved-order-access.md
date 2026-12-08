@@ -57,6 +57,17 @@ releases.
    identities, graph adapters, routes and diagnostic paths remain outside
    peer composition. Restaurant customer senders provide no fallback.
 
+## Proposed amendment (8 December 2026): payment receipt in the chat
+
+Status: **Proposed.** It becomes Accepted when phase P2 of OrdeloAgent `plans/ordelo-wa-conversation/agent-run-order-events.md` is live-checked.
+
+When a linked web order is paid, the chat receives a payment receipt without the order-page proof, in two cases:
+
+- the order was checked out from the chat's own ordering link (`?via=wa`);
+- the chat was linked by an invitation made from a recovered or full grant.
+
+The receipt lists the items with modifiers, the fees and the total. Invitations made from a status-only grant get a summary receipt: order number, restaurant, mode, status and Track order. The receipt never carries the address, notes, the handover code or the `/o/` link. Those remain proof-gated releases under decision 3.
+
 ## Consequences
 
 - Checkout entry and invitation redemption keep their separate

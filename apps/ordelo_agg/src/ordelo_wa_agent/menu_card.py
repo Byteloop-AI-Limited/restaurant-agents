@@ -26,19 +26,18 @@ def _button(url: str, title: str = BUTTON_TITLE) -> Any:
     return ButtonUrl(title=title, url=url)
 
 
-async def send_url_card(wa: Any, *, to: str, url: str, body: str, title: str, image: str | None = None) -> None:
+async def send_url_card(wa: Any, *, to: str, url: str, body: str, title: str, image: str | None = None) -> Any:
     """One provider attempt. Only a construction failure (before any send) falls back to the body with the URL inline.
     The URL is never logged: for the order-page card it is a bearer link."""
     try:
         button = _button(url, title)
     except Exception as exc:  # construction only: nothing has been sent yet
         logger.warning("ordelo_wa: url card unavailable title={} error_type={}", title, type(exc).__name__)
-        await wa.send_message(to=to, text=f"{body}\n{url}")
-        return
+        return await wa.send_message(to=to, text=f"{body}\n{url}")
     if image:
-        await wa.send_image(to=to, image=image, caption=body, buttons=button)
+        return await wa.send_image(to=to, image=image, caption=body, buttons=button)
     else:
-        await wa.send_message(to=to, text=body, buttons=button)
+        return await wa.send_message(to=to, text=body, buttons=button)
 
 
 async def send_menu_card(wa: Any, *, to: str, url: str, body: str, image: str | None = None) -> None:

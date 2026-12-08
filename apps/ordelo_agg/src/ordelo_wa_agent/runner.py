@@ -15,8 +15,10 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from restaurant_agent_runtime.rest_agent.agent_runner import _repair_malformed_tool_call_tail
 
-from ordelo_wa_agent.graph import AgentState, RunContext, build_graph, customer_input, display_name
+from ordelo_wa_agent.graph import WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, display_name
 from ordelo_wa_agent.menu_navigation import MENU_TITLES, MenuCallback
+from ordelo_wa_agent.send import ThreadedSender
+from ordelo_wa_agent.operator_commands import DEBUG, RESET, RESET_DONE, RESET_REFUSED, debug_text
 
 CONSENT_STALE_MSG = "Call tool `capture_marketing_consent`: this inactive chat is due for the marketing question."
 THREAD_ID = re.compile(r"ORDELO_WA-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -134,6 +136,28 @@ class GraphRunner:
         except Exception as exc:
             logger.warning("ordelo_wa: customer turn failed error_type={}", type(exc).__name__)
 
+    async def operator_command(self, sender: str, name: str):
+        """/reset or /debug: answered outside the graph, never recorded, never allocates a thread."""
+        try:
+            async with self.locked(sender):
+                is_overwatch = getattr(self.services.storefront, "is_overwatch", None)
+                allowed = bool(is_overwatch) and await is_overwatch(sender)
+                logger.info("ordelo_wa: operator command={} allowed={}", name, allowed)
+                if not allowed:
+                    if name == RESET:
+                        await self.services.wa.send_message(to=sender, text=RESET_REFUSED)
+                    return
+                thread_id = await self.threads.current(sender)
+                if name == RESET:
+                    if thread_id:
+                        await self.threads.close(thread_id)
+                    await self.services.wa.send_message(to=sender, text=RESET_DONE)
+                elif name == DEBUG:
+                    state = await self.snapshot(thread_id) if thread_id else None
+                    await self.services.wa.send_message(to=sender, text=debug_text(thread_id, state))
+        except Exception as exc:
+            logger.warning("ordelo_wa: operator command failed error_type={}", type(exc).__name__)
+
     async def stale_turn(self, thread_id: str, sender: str, system_msg: str):
         async with self.locked(sender):
             stale = await self.threads.stale(thread_id, sender)
@@ -170,15 +194,17 @@ class GraphRunner:
         graph, config = await self.session(context.thread_id)
         updates = dict(state_update_dict or {})
         state = (await graph.aget_state(config)).values
+        if context.wa_client is None:
+            context.wa_client = ThreadedSender(self.services.wa, {**state, **updates}, event=bool(context.event))
         if wa_name is not None:
             updates["wa_name"] = wa_name
         if message is not None:
             updates["messages"] = [message]
         if not persist_only and not state.get("welcomed") and not (
-            context.stale or context.callback or context.menu_callback or context.check_status
-        ):
+            context.stale or context.event or context.callback or context.menu_callback or context.check_status or context.token_kind
+        ):  # a token turn ends in redeem, which sends its own fixed outcome and marks the chat welcomed
             updates.setdefault("messages", []).insert(0, SystemMessage(
-                content="Call tool send_welcome_message", id="ordelo-welcome-seed",
+                content="Call tool send_welcome_message", id=WELCOME_SEED,
             ))
         if persist_only and context.private_kind:
             # Checkpoint the seed and private details before the send node runs.

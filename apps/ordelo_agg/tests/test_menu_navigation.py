@@ -218,20 +218,26 @@ async def test_expired_card_and_thread_rollover_cannot_start_a_location_request(
 
 
 async def test_bound_status_button_and_followup_use_fresh_authorized_order(peer):
-    p = peer(call("order_status"), call("send_options", text="Placed four minutes ago.", options=["Check status"]))
+    p = peer(call("update_customer", message="The restaurant is preparing your food."),  # the due event's agent run
+             call("order_status"), call("send_options", text="Placed four minutes ago.", options=["Check status"]))
     graph = runner(p.app)
     thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
     first_event = event(p.db, thread, 1, update_due=True, started=True, name="preparing")
     await graph.services.progress.order_event(first_event, graph)
     card, = p.sends
+    # Q6: the update is plain model-written text; STOP and Track order are only on the payment receipt.
+    assert card.body["body"] == "The restaurant is preparing your food."
+    assert "Reply STOP to stop updates." not in str(card.body) and "action" not in card.body  # no buttons
+    bound = button_payload("/OrdeloCheckStatus", order_number=ORDER)  # still sent by older update cards
     p.db.status = [
         {"order_number": ORDER, "state": "on_its_way", "collection": False,
          "timing": {"placed_at": "2026-12-08T00:38:00Z", "pickup_at": "2026-12-08T01:08:00Z"}},
         {"order_number": COLLECTION, "state": "ready_for_collection", "collection": True},
     ]
-    await tap(p, "bound", card, "Check status")
+    await post(p, "bound", "interactive", body=bound, ref=card.id)
     text = p.sends[-1].body["body"]["text"]
-    assert "on its way" in text.lower() and "don't have an arrival estimate" in text and "01:08" not in text
+    assert text == f"{ORDER} · Your rider has picked up your order and will be with you shortly."
+    assert list(choices(p.sends[-1])) == ["Check status"]  # in progress without an order page: never Open menu
     assert (await state(p.app))["selected_order"] == ORDER
     await post(p, "follow-up", body="How long?")
     assert '"elapsed_since_placement_minutes": 4' in str([msg.content for msg in p.model.inputs[-1]])
@@ -241,7 +247,7 @@ async def test_bound_status_button_and_followup_use_fresh_authorized_order(peer)
     assert ORDER in p.sends[-1].body["body"]["text"] and COLLECTION in p.sends[-1].body["body"]["text"]
     assert (await state(p.app))["selected_order"] is None
     p.db.status.pop(0)
-    await tap(p, "bound-expired", card, "Check status")
+    await post(p, "bound-expired", "interactive", body=bound, ref=card.id)
     assert p.sends[-1].body["body"]["text"] == NO_ACCESS
     assert (await state(p.app))["retain_thread"]
     assert not hasattr(p.db, "profile_reads")
@@ -261,7 +267,7 @@ async def test_relative_hours_preserve_each_autumn_clock_instant(peer, hour):
     assert p.clock_reads == [p.now[0]]
 
 
-async def test_check_status_says_arrival_estimate_is_unavailable_before_pickup(peer):
+async def test_check_status_gives_the_pickup_eta_without_arrival_add_ons(peer):
     p = peer()
     graph = runner(p.app)
     thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
@@ -271,7 +277,7 @@ async def test_check_status_says_arrival_estimate_is_unavailable_before_pickup(p
         "order_number": ORDER, "state": "rider_assigned", "collection": False,
         "timing": {"pickup_at": "2026-12-08T01:08:00Z"},
     }]
-    await tap(p, "bound-before-pickup", p.sends[-1], "Check status")
-    text = p.sends[-1].body["body"]["text"]
-    assert "Restaurant pickup estimate:" in text
-    assert "I don't have an arrival estimate yet." in text
+    await post(p, "bound-before-pickup", "interactive", ref=p.sends[-1].id,
+               body=button_payload("/OrdeloCheckStatus", order_number=ORDER))
+    assert p.sends[-1].body["body"]["text"] == (
+        f"{ORDER} · A rider has been assigned and the restaurant is preparing your food. The rider will collect it from the restaurant at 01:08 UK time.")

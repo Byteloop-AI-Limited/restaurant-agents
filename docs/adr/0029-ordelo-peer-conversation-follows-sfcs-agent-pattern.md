@@ -69,6 +69,22 @@ A customer turn uses one aware UTC instant for timing, with London display. Scop
 
 The welcome has a single linked-order updates and STOP line. **Open menu** leads to the validated shopping location or a postcode prompt with **Share location** first and **Browse towns** second. Native location replies use the existing webhook and postcode hint. A service-only read supplies the saved town. The website owns restaurant choice, postcode confirmation and verification for previous orders outside the chat scope.
 
+## Proposed amendment (8 December 2026): order events run the agent
+
+Status: **Proposed.** It becomes Accepted when phase P2 of OrdeloAgent `plans/ordelo-wa-conversation/agent-run-order-events.md` is live-checked. It supersedes decision 7's "persist_only (no model)" and decision 4's "mirrored in the peer" for `update_customer`.
+
+- **Payment receipt.** On the first paid claim, the peer sends the payment receipt directly, with no model. The receipt shows the order, restaurant, mode, items, fees, "Payment received (hold placed)", Track order and the STOP line, and is claimed at most once in SQL. The peer then writes `reply_to_msg_id` and `order_number` with `state_update_dict`, and records the receipt's contents as a SystemMessage. This is the same sequence as the SFCS `payment_complete` webhook.
+- **A due order event** runs the agent:
+  - The event's facts and the owner's wording-table phrase go into the thread as a SystemMessage.
+  - The model is bound to `update_customer` alone and writes the update under the style rules.
+  - `update_customer` is the RT tool, **imported as is**. The peer's `RunContext` supplies `recipient` and a `wa_client` send adapter.
+  - Every peer send replies to `reply_to_msg_id` while it is set.
+- **A model failure** sends the wording-table text once as a fallback. A send attempt that raised is never followed by a fallback (OrdeloAgent ADR 0006).
+- **An event that is not due** stays persist-only.
+- **A terminal event** clears `order_number` and `reply_to_msg_id` after its update has been sent.
+- The version guard, the claim-supplied thread, at-most-once per ticket and the STOP rules are unchanged.
+- The peer still never constructs `RestaurantRuntime`, `GraphAdapter` or `OperationalLookupCache`.
+
 ## Consequences
 
 - One-use tokens (`ORDELO-INV-`, `ORDELO-ME-`, `ORDELO-RETURN-`) are the only

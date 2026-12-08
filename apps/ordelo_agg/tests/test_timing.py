@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from ordelo_wa_agent.timing import order_timing, resolve_london_time
+from ordelo_wa_agent.timing import order_timing, resolve_london_time, uk_time
 
 
 NOW = datetime(2026, 7, 6, 22, 50, tzinfo=UTC)
@@ -68,7 +68,7 @@ def test_pickup_timing_uses_mode_latest_instant_and_london_date(state, collectio
     assert facts["pickup_estimate_kind"] == kind and facts[countdown_key] == count
     assert facts["pickup_estimate_status"] == ("upcoming" if count else "due_now")
     if count:
-        assert facts["pickup_at"] == "2026-07-07 00:10 BST"
+        assert facts["pickup_at"] == "00:10 UK time tomorrow"
     if collection:
         assert "arrival_eta_available" not in facts
     else:
@@ -81,7 +81,7 @@ def test_redispatch_stale_transit_and_revised_pickup_use_current_milestone():
         "timing": {"pickup_at": "2026-07-06T22:45:00Z", "delivered_at": "2026-07-06T22:49:00Z"},
     }
     assert order_timing(row, NOW) == {
-        "pickup_at": "2026-07-06 23:45 BST", "pickup_estimate_kind": "restaurant_pickup",
+        "pickup_at": "23:45 UK time", "pickup_estimate_kind": "restaurant_pickup",
         "pickup_estimate_status": "passed", "arrival_eta_available": False,
     }
     row["timing"]["pickup_at"] = "2026-07-06T23:00:00Z"
@@ -96,7 +96,7 @@ def test_reported_pickup_estimate_is_not_reused_as_arrival_eta_after_dispatch():
     }}
     assert order_timing(row, now)["minutes_until_restaurant_pickup"] == 26
     assert order_timing({**row, "state": "on_its_way"}, now) == {
-        "placed_at": "2026-12-08 00:38 GMT", "elapsed_since_placement_minutes": 4,
+        "placed_at": "00:38 UK time", "elapsed_since_placement_minutes": 4,
         "arrival_eta_available": False,
     }
 
@@ -113,12 +113,12 @@ def test_payment_and_placement_evidence_stay_distinct(state, authorised, capture
         "payment_captured_at": f"2026-07-06T{captured}:00Z" if captured else None,
     }
     facts = order_timing({"state": state, "collection": False, "timing": raw}, NOW)
-    assert facts["placed_at"] == "2026-07-06 23:10 BST"
+    assert facts["placed_at"] == "23:10 UK time"
     assert facts["elapsed_since_placement_minutes"] == 40
     assert facts.get("elapsed_since_payment_authorisation_minutes") == (30 if authorised else None)
     assert facts.get("elapsed_since_payment_capture_minutes") == (20 if captured else None)
-    assert facts.get("payment_authorised_at") == ("2026-07-06 23:20 BST" if authorised else None)
-    assert facts.get("payment_captured_at") == ("2026-07-06 23:30 BST" if captured else None)
+    assert facts.get("payment_authorised_at") == ("23:20 UK time" if authorised else None)
+    assert facts.get("payment_captured_at") == ("23:30 UK time" if captured else None)
 
 
 @pytest.mark.parametrize(("state", "collection", "completion_key"), [
@@ -131,10 +131,10 @@ def test_completion_duration_uses_the_correct_terminal_instant(state, collection
         "collected_at": "2026-10-25T01:20:00+00:00", "ready_at": "2026-10-25T01:25:00+01:00",
     }}
     facts = order_timing(row, datetime(2026, 10, 25, 2, tzinfo=UTC))
-    assert facts["placed_at"] == "2026-10-25 01:20 BST"
-    assert facts[completion_key] == "2026-10-25 01:20 GMT"
+    assert facts["placed_at"] == "01:20 UK time"
+    assert facts[completion_key] == "01:20 UK time"
     assert facts["elapsed_to_completion_minutes"] == 60
-    assert facts.get("ready_at") == ("2026-10-25 01:25 BST" if collection else None)
+    assert facts.get("ready_at") == ("01:25 UK time" if collection else None)
     assert {"delivered_at", "collected_at"} & facts.keys() == {completion_key}
     assert "elapsed_since_placement_minutes" not in facts
 
@@ -145,10 +145,10 @@ def test_ready_does_not_imply_collected_and_cancelled_estimate_is_hidden():
         "pickup_at": "2026-07-06T22:40:00Z", "collected_at": "2026-07-06T22:45:00Z",
     }}
     assert order_timing(row, NOW) == {
-        "placed_at": "2026-07-06 23:15 BST", "ready_at": "2026-07-06 23:35 BST",
+        "placed_at": "23:15 UK time", "ready_at": "23:35 UK time",
         "elapsed_since_placement_minutes": 35,
     }
-    assert order_timing({**row, "state": "cancelled"}, NOW) == {"placed_at": "2026-07-06 23:15 BST"}
+    assert order_timing({**row, "state": "cancelled"}, NOW) == {"placed_at": "23:15 UK time"}
 
 
 @pytest.mark.parametrize("bad_value", [
@@ -167,6 +167,17 @@ def test_impossible_durations_are_omitted():
         "delivered_at": NOW - timedelta(minutes=21),
         "payment_captured_at": NOW + timedelta(minutes=1),
     }}
-    assert order_timing(row, NOW) == {"placed_at": "2026-07-06 23:30 BST"}
+    assert order_timing(row, NOW) == {"placed_at": "23:30 UK time"}
     row["timing"]["placed_at"] = NOW + timedelta(minutes=5)
     assert order_timing({**row, "state": "preparing"}, NOW) == {"arrival_eta_available": False}
+
+
+@pytest.mark.parametrize(("instant", "expected"), [
+    (datetime(2026, 7, 6, 22, 55, tzinfo=UTC), "23:55 UK time"),
+    (datetime(2026, 7, 6, 23, 5, tzinfo=UTC), "00:05 UK time tomorrow"),
+    (datetime(2026, 7, 5, 22, 0, tzinfo=UTC), "23:00 UK time yesterday"),
+    (datetime(2026, 7, 9, 11, 0, tzinfo=UTC), "12:00 UK time on Thu 9 Jul"),
+    (datetime(2026, 12, 8, 9, 42, tzinfo=UTC), "09:42 UK time on Tue 8 Dec"),
+])
+def test_one_customer_time_format_adds_the_day_only_when_not_today(instant, expected):
+    assert uk_time(instant, NOW) == expected

@@ -113,8 +113,16 @@ def _timestamp(value: object) -> datetime | None:
     return None
 
 
-def _display(instant: datetime) -> str:
-    return instant.astimezone(LONDON).strftime("%Y-%m-%d %H:%M %Z")
+def uk_time(instant: datetime, now: datetime) -> str:
+    """The one customer time format: "HH:MM UK time", with the day only when it is not today in London."""
+    local, today = instant.astimezone(LONDON), _as_utc(now).astimezone(LONDON).date()
+    text = f"{local:%H:%M} UK time"
+    days = (local.date() - today).days
+    if days == 1:
+        return f"{text} tomorrow"
+    if days == -1:
+        return f"{text} yesterday"
+    return text if days == 0 else f"{text} on {local:%a} {local.day} {local:%b}"
 
 
 def order_timing(row: Mapping, now: datetime) -> OrderTiming:
@@ -137,15 +145,15 @@ def order_timing(row: Mapping, now: datetime) -> OrderTiming:
     captured = actual("payment_captured_at")
     ongoing = state in _ACTIVE_STATES or state == "ready_for_collection"
     if authorised is not None:
-        facts["payment_authorised_at"] = _display(authorised)
+        facts["payment_authorised_at"] = uk_time(authorised, now)
         if ongoing:
             facts["elapsed_since_payment_authorisation_minutes"] = floor((now - authorised).total_seconds() / 60)
     if captured is not None and (authorised is None or authorised <= captured):
-        facts["payment_captured_at"] = _display(captured)
+        facts["payment_captured_at"] = uk_time(captured, now)
         if ongoing:
             facts["elapsed_since_payment_capture_minutes"] = floor((now - captured).total_seconds() / 60)
     if placed is not None:
-        facts["placed_at"] = _display(placed)
+        facts["placed_at"] = uk_time(placed, now)
         if ongoing:
             facts["elapsed_since_placement_minutes"] = floor((now - placed).total_seconds() / 60)
 
@@ -153,16 +161,16 @@ def order_timing(row: Mapping, now: datetime) -> OrderTiming:
     if collection is False and state == "delivered":
         completion = actual("delivered_at")
         if completion is not None:
-            facts["delivered_at"] = _display(completion)
+            facts["delivered_at"] = uk_time(completion, now)
     if collection is True:
         if state in {"ready_for_collection", "collected"}:
             ready = actual("ready_at")
             if ready is not None:
-                facts["ready_at"] = _display(ready)
+                facts["ready_at"] = uk_time(ready, now)
         if state == "collected":
             completion = actual("collected_at")
             if completion is not None:
-                facts["collected_at"] = _display(completion)
+                facts["collected_at"] = uk_time(completion, now)
                 if ready is not None and ready > completion:
                     del facts["ready_at"]
     if placed is not None and completion is not None:
@@ -174,7 +182,7 @@ def order_timing(row: Mapping, now: datetime) -> OrderTiming:
     pickup = _timestamp(raw.get("pickup_at"))
     if (state in PICKUP_ESTIMATE_STATES and isinstance(collection, bool)
             and pickup is not None and (placed is None or pickup >= placed)):
-        facts["pickup_at"] = _display(pickup)
+        facts["pickup_at"] = uk_time(pickup, now)
         facts["pickup_estimate_kind"] = "collection" if collection else "restaurant_pickup"
         remaining = (pickup - now).total_seconds()
         if remaining < 0:

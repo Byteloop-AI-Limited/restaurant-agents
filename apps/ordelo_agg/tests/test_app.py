@@ -32,6 +32,8 @@ class FakeConfigDb:
         self.reads = []
 
     def rpc(self, name, args):
+        if name == "ordelo_wa_receipt_claim":
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data={"result": "not_paid"}))
         if name == "ordelo_wa_entry_create":  # chat-started updates; off unless a test turns it on
             self.entries = getattr(self, "entries", []) + [args]
             return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "entry_result", False)))
@@ -195,12 +197,37 @@ def test_two_peer_apps_keep_their_own_clients_and_inboxes():
     assert a_rt.wa_client is a_wa and b_rt.wa_client is b_wa and a_wa is not b_wa
     assert a_rt.inbound._wa is a_wa and b_rt.inbound._wa is b_wa
     assert (a_rt.settings.inbox, b_rt.settings.inbox) == ("1001", "2002")
-    assert len(a_wa.handlers) == 3 and len(b_wa.handlers) == 3
+    assert len(a_wa.handlers) == 4 and len(b_wa.handlers) == 4
     with TestClient(a_app) as client:
         assert client.get("/identity").json() == {"app": "ORDELO_WA", "waba_namespace": "ordelo_wa"}
         assert client.get("/healthz").json() == {"status": "ok"}
         # No internal routes: the backend never calls the peer in S1.
         assert client.post("/internal/challenge-delivery", content=b"{}").status_code == 404
+
+
+@pytest.mark.parametrize("status,code", [("sent", None), ("delivered", None), ("read", None), ("failed", 131026)])
+async def test_message_status_is_logged_by_message_id_without_the_phone(status, code):
+    from loguru import logger
+    from pywa.handlers import MessageStatusHandler
+    from pywa.types.message_status import MessageStatusType
+
+    from ordelo_wa_agent.app import log_message_status, message_ref
+
+    _app, wa = build(1001)
+    handler, = [h for h in wa.handlers if isinstance(h, MessageStatusHandler)]
+    assert handler._callback is log_message_status
+    lines = []
+    sink = logger.add(lambda message: lines.append(str(message)), level="INFO")
+    try:
+        await log_message_status(wa, SimpleNamespace(
+            id="wamid.status1", status=MessageStatusType(status), from_user=SimpleNamespace(wa_id=PHONE, name="Priya"),
+            error=SimpleNamespace(code=code, message=f"phone {PHONE}") if code else None,
+        ))
+    finally:
+        logger.remove(sink)
+    line, = lines
+    assert f"ref={message_ref('wamid.status1')} status={status} error_code={code}" in line and "wamid" not in line
+    assert PHONE not in line and "Priya" not in line
 
 
 def test_incomplete_namespace_fails_startup():

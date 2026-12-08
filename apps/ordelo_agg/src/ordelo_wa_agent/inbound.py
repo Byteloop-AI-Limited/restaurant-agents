@@ -7,6 +7,7 @@ from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonD
 
 from ordelo_wa_agent.consent import ConsentData
 from ordelo_wa_agent.menu_navigation import MenuCallback
+from ordelo_wa_agent.operator_commands import command
 from ordelo_wa_agent.progress import PHONE
 
 ORDER_NUMBER = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[0-9]{2}")
@@ -35,7 +36,12 @@ class InboundHandler:
 
     async def __call__(self, client, message):
         identity = self._validate(client, message)
-        if identity:
+        if not identity:
+            return
+        name = command(getattr(message, "text", None)) if getattr(message, "location", None) is None else None
+        if name:
+            await self._runner.operator_command(identity[0], name)
+        else:
             await self._runner.customer_turn(
                 *identity, text=getattr(message, "text", None) or "", pin=getattr(message, "location", None),
                 callback_context=getattr(getattr(message, "reply_to_message", None), "message_id", None),

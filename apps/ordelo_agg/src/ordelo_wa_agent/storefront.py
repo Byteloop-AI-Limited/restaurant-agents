@@ -13,7 +13,10 @@ import time
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 
+from loguru import logger
+
 CONFIG_KEY = "RESTAURANT_MENU_APP_URL"
+OVERWATCH_KEY = "overwatch_list"  # the same allowlist the restaurant apps use for /reset and /debug
 IMAGE_KEY = "ORDELO_WA_MENU_IMAGE_URL"  # optional Ordelo-owned image for the menu card; absent -> text card
 TTL_SECONDS = 5 * 60
 ENTRY_MARKER = "via=wa"
@@ -41,6 +44,7 @@ class Storefront:
         self._clock = clock
         self._cached: tuple[str, float] | None = None
         self._image: tuple[str | None, float] | None = None
+        self._overwatch: tuple[frozenset[str], float] | None = None
 
     def _read(self) -> str:
         response = (self._client.table("ordelo_config").select("config_value")
@@ -72,6 +76,28 @@ class Storefront:
         value = await asyncio.to_thread(self._read_image)
         self._image = (value, now + self._ttl)
         return value
+
+    def _read_overwatch(self) -> frozenset[str]:
+        response = (self._client.table("ordelo_config").select("config_value")
+                    .eq("config_key", OVERWATCH_KEY).limit(1).execute())
+        data = getattr(response, "data", None)
+        value = data[0].get("config_value") if data else None
+        if not isinstance(value, str):
+            raise ValueError(f"No config found for {OVERWATCH_KEY} in ordelo_config")
+        return frozenset(part.strip().lstrip("+") for part in value.split(",") if part.strip().lstrip("+"))
+
+    async def is_overwatch(self, sender: str | None) -> bool:
+        """Privileged operator access: False when the allowlist cannot be read (fails closed, never cached)."""
+        if not sender:
+            return False
+        now = self._clock()
+        try:
+            if not (self._overwatch and self._overwatch[1] > now):
+                self._overwatch = (await asyncio.to_thread(self._read_overwatch), now + self._ttl)
+        except Exception as exc:
+            logger.warning("ordelo_wa: overwatch allowlist unavailable error_type={}", type(exc).__name__)
+            return False
+        return sender.strip().lstrip("+") in self._overwatch[0]
 
     async def link(self, town: str | None) -> str:
         return shopping_link(await self.base(), town)
