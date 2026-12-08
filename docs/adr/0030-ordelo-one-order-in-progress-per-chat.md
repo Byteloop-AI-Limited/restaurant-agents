@@ -56,7 +56,8 @@ could not answer about it.
 
 ## References
 
-- Plan: OrdeloAgent `plans/ordelo-wa-conversation/in-progress-block-and-saved-details.md`
+- Release and live verification: OrdeloAgent `docs/releases/in-progress-block-and-saved-details-2026-12-08.md`
+- Operations: OrdeloAgent `docs/ordelo-wa-operations.md` ("One order at a time and chat-link saved details")
 - SQL: OrdeloAgent `ordelo_datamodels/ordering/ordelo_wa_entry.sql`
 - OrdeloAgent `utils_common/ordelo_wa/entry.py`, `utils_common/web_ordering/web_checkout.py`
 - Peer `apps/ordelo_agg/src/ordelo_wa_agent/app.py` (`/entry-status`), `runner.py`

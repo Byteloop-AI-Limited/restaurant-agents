@@ -44,7 +44,8 @@ start it.
 
 ## References
 
-- Plan: OrdeloAgent `plans/ordelo-wa-conversation/in-progress-block-and-saved-details.md`
+- Release and live verification: OrdeloAgent `docs/releases/in-progress-block-and-saved-details-2026-12-08.md`
+- Operations: OrdeloAgent `docs/ordelo-wa-operations.md` ("One order at a time and chat-link saved details")
 - SQL: OrdeloAgent `ordelo_datamodels/ordering/ordelo_wa_profile.sql`
 - Storefront `components/ordelo/SavedDetails.tsx`, `components/ordelo/CheckoutFlow.tsx`
 - Related: [ADR-0030](0030-ordelo-one-order-in-progress-per-chat.md)

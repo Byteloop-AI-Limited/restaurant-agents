@@ -87,7 +87,8 @@ Status: **Proposed.** It becomes Accepted when phase P2 of OrdeloAgent `plans/or
 
 ## Consequences
 
-- One-use tokens (`ORDELO-INV-`, `ORDELO-ME-`, `ORDELO-RETURN-`) are the only
+- One-use tokens (`ORDELO-INV-`, `ORDELO-ME-`; `ORDELO-RETURN-` was retired by
+  [ADR-0031](0031-ordelo-claimed-link-proves-chat-for-saved-details.md)) are the only
   inbound text kept out of `messages`; they are routed to their tool and
   recorded as a placeholder.
 - A model outage stops new conversations (no welcome) and ordinary answers;
