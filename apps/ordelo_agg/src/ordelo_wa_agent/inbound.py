@@ -1,131 +1,84 @@
-"""Route inbound shopping and order-scoped progress on the bound WhatsApp client.
+"""Validate and deduplicate Meta updates before passing them to the peer graph."""
 
-S6: a postcode in the text, or a location pin (via location.postcode_for), becomes an opaque 2-hour hint
-(OrdeloAgent ordering/ordelo_wa_hint.sql, ordelo_wa_hint_create) so the storefront's postcode box opens
-pre-filled. The postcode never goes in the URL and is never logged.
-Chat-started updates: every shopping link also carries an opaque entry token for this chat
-(ordering/ordelo_wa_entry.sql, ordelo_wa_entry_create); the first ?via=wa checkout it leads to claims it and
-the order is subscribed to this chat by default. Without a stored entry the plain link is sent.
-"""
-
-import asyncio
-import hashlib
-import secrets
+import re
 from collections import OrderedDict
-from typing import Any, Callable
 
-from loguru import logger
+from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
 
-from ordelo_wa_agent import messages
-from ordelo_wa_agent.intent import classify
-from ordelo_wa_agent.location import POSTCODE, postcode_for
-from ordelo_wa_agent.progress import PHONE, Progress
+from ordelo_wa_agent.consent import ConsentData
+from ordelo_wa_agent.menu_navigation import MenuCallback
+from ordelo_wa_agent.operator_commands import command
+from ordelo_wa_agent.progress import PHONE
 
-
-class _Seen:
-    """Bounded in-process memory of provider message ids (one worker per app)."""
-
-    def __init__(self, limit: int = 5000) -> None:
-        self._items: OrderedDict[str, None] = OrderedDict()
-        self._limit = limit
-
-    def add(self, key: str) -> bool:
-        if key in self._items:
-            return False
-        self._items[key] = None
-        if len(self._items) > self._limit:
-            self._items.popitem(last=False)
-        return True
+ORDER_NUMBER = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[0-9]{2}")
 
 
 class InboundHandler:
-    def __init__(self, settings: Any, wa_client: Any, storefront: Any, progress: Progress,
-                 locate: Callable[..., Any] = postcode_for) -> None:
-        self._s = settings
-        self._locate = locate
-        self._wa = wa_client
-        self._storefront = storefront
-        self._progress = progress
-        self._seen = _Seen()
+    def __init__(self, settings, wa_client, runner):
+        self._wa, self._settings, self._runner = wa_client, settings, runner
+        self._seen: OrderedDict[str, None] = OrderedDict()
 
-    async def __call__(self, client: Any, message: Any) -> None:
-        # Only the client bound to this app may answer; a message from another client is ignored.
+    def _validate(self, client, event):
         if client is not self._wa:
-            logger.error("ordelo_wa: message arrived on a foreign client; ignored")
-            return
-        inbox = getattr(getattr(message, "metadata", None), "phone_number_id", None)
-        if inbox is not None and str(inbox) != self._s.inbox:
-            return
-        message_id = str(getattr(message, "id", "") or "")
-        if not message_id or not self._seen.add(message_id):
-            return
-        sender = str(getattr(getattr(message, "from_user", None), "wa_id", "") or "")
-        if not PHONE.fullmatch(sender):
-            return
-        raw = getattr(message, "text", None)
-        text = raw[:1000] if isinstance(raw, str) else ""
-        pin = getattr(message, "location", None)
-        if not text and pin is not None:
-            await self._wa.send_message(to=sender, text=await self._location_reply(pin, sender))
-            return
-        intent = classify(text, self._s.towns)
-        reply = await self._progress.reply(intent.kind, sender, text)
-        await self._wa.send_message(to=sender, text=reply or await self._reply_for(intent, sender))
-
-    async def _reply_for(self, intent, sender: str) -> str:
-        if intent.kind == "other":
-            return messages.HELP
-        try:
-            if intent.postcode_hint and POSTCODE.match(intent.postcode_hint):
-                hinted = await self._hinted_link(intent.postcode_hint)
-                if hinted:
-                    url, note = await self._with_entry(hinted, sender)
-                    return messages.SHOPPING_LINK_HINT.format(url=url, postcode=intent.postcode_hint) + note
-            url, note = await self._with_entry(await self._storefront.link(intent.town_hint), sender)
-            return messages.SHOPPING_LINK.format(url=url) + note
-        except Exception as exc:  # absent/invalid config row or database error
-            logger.warning("ordelo_wa: storefront link unavailable error_type={}", type(exc).__name__)
-            return messages.ENTRY_UNAVAILABLE
-
-    async def _location_reply(self, pin: Any, sender: str) -> str:
-        try:
-            postcode = await self._locate(getattr(pin, "latitude", None), getattr(pin, "longitude", None))
-            hinted = await self._hinted_link(postcode) if postcode else None
-            if hinted:
-                url, note = await self._with_entry(hinted, sender)
-                return messages.SHOPPING_LINK_HINT.format(url=url, postcode=postcode) + note
-            url, note = await self._with_entry(await self._storefront.link(None), sender)
-            return messages.LOCATION_UNKNOWN.format(url=url) + note
-        except Exception as exc:
-            logger.warning("ordelo_wa: location reply failed error_type={}", type(exc).__name__)
-            return messages.ENTRY_UNAVAILABLE
-
-    async def _hinted_link(self, postcode: str) -> str | None:
-        """<storefront>/town?via=wa&hint=<token>, or None when the hint can't be stored (the plain link follows)."""
-        token = secrets.token_urlsafe(32)
-        try:
-            stored = await asyncio.to_thread(lambda: self._s.database_client.rpc(
-                "ordelo_wa_hint_create",
-                {"p_token_hash": hashlib.sha256(token.encode()).hexdigest(), "p_postcode": postcode},
-            ).execute().data)
-        except Exception as exc:
-            logger.warning("ordelo_wa: postcode hint unavailable error_type={}", type(exc).__name__)
             return None
-        if stored is not True:
+        inbox = getattr(getattr(event, "metadata", None), "phone_number_id", None)
+        if inbox is not None and str(inbox) != self._settings.inbox:
             return None
-        return f"{await self._storefront.link(None)}&hint={token}"
+        user = getattr(event, "from_user", None)
+        sender = str(getattr(user, "wa_id", "") or "")
+        message_id = getattr(event, "id", None)
+        if not PHONE.fullmatch(sender) or not isinstance(message_id, str) or not message_id or message_id in self._seen:
+            return None
+        self._seen[message_id] = None
+        if len(self._seen) > 5000:
+            self._seen.popitem(last=False)
+        return sender, message_id, getattr(user, "name", None)
 
-    async def _with_entry(self, url: str, sender: str) -> tuple[str, str]:
-        """Add this chat's entry token so the order it leads to gets updates here; on failure, the plain link."""
-        token = secrets.token_urlsafe(32)
+    async def __call__(self, client, message):
+        identity = self._validate(client, message)
+        if not identity:
+            return
+        name = command(getattr(message, "text", None)) if getattr(message, "location", None) is None else None
+        if name:
+            await self._runner.operator_command(identity[0], name)
+        else:
+            await self._runner.customer_turn(
+                *identity, text=getattr(message, "text", None) or "", pin=getattr(message, "location", None),
+                callback_context=getattr(getattr(message, "reply_to_message", None), "message_id", None),
+            )
+
+    async def callback(self, client, event):
+        identity = self._validate(client, event)
+        if not identity:
+            return
+        raw = getattr(event, "data", "")
+        if not isinstance(raw, str) or len(raw) > 256:
+            return
+        context = getattr(getattr(event, "reply_to_message", None), "message_id", None)
         try:
-            stored = await asyncio.to_thread(lambda: self._s.database_client.rpc(
-                "ordelo_wa_entry_create",
-                {"p_token_hash": hashlib.sha256(token.encode()).hexdigest(), "p_destination": sender},
-            ).execute().data)
-        except Exception as exc:
-            logger.warning("ordelo_wa: entry link unavailable error_type={}", type(exc).__name__)
-            return url, ""
-        if stored is not True:
-            return url, ""
-        return f"{url}&entry={token}", messages.UPDATES_NOTE
+            menu = MenuCallback.model_validate_json(raw)
+        except ValueError:
+            pass
+        else:
+            await self._runner.customer_turn(*identity, menu_callback=menu, callback_context=context)
+            return
+        consent = ConsentData.parse(raw)
+        try:
+            if consent:
+                data = CallbackButtonData(action="/OrdeloSelectConsent", token=consent.t)
+            else:
+                data = CallbackButtonData.model_validate_json(raw)
+        except ValueError:
+            return
+        if data.action == "/OrdeloCheckStatus" and set(data.model_extra or {}) == {"order_number"}:
+            if isinstance(data.order_number, str) and ORDER_NUMBER.fullmatch(data.order_number):
+                await self._runner.customer_turn(*identity, check_status=True, check_order=data.order_number)
+        elif data.action == "/OrdeloOption" and set(data.model_extra or {}) == {"label"}:
+            if data.label == "Check status":
+                await self._runner.customer_turn(*identity, check_status=True)
+            elif data.label in ("STOP", "Stop updates"):
+                await self._runner.customer_turn(*identity, text=data.label)
+        elif (data.action in {"/OrdeloStop", "/OrdeloSelectConsent"}
+              and set(data.model_extra or {}) == {"token"}
+              and isinstance(data.token, str) and 24 <= len(data.token) <= 64):
+            await self._runner.customer_turn(*identity, callback=data, callback_context=context)

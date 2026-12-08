@@ -2,7 +2,7 @@ drop table thread;
 create table thread (
     thread_id text,
     agent text,
-    recipient varchar(12),
+    recipient varchar(15),  -- widened for ORDELO_WA (thread_recipient_width.sql)
     is_active boolean,
     retain_thread boolean default false,
     dt date default current_date,

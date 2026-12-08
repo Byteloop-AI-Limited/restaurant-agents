@@ -1,55 +1,159 @@
-"""Order-scoped progress on the peer's bound client.
-
-All authority is in service-role RPCs in OrdeloAgent
-ordelo_datamodels/notifications/ordelo_wa_progress.sql and, for the S1a saved-details code
-(Progress.reply -> ordelo_wa_profile_check_claim), ordelo_datamodels/ordering/ordelo_wa_profile.sql. Outputs are fixed and
-never include a private order grant, item, address, code or rider detail.
+"""Order status, the payment receipt and agent-run order events over OrdeloAgent's ordelo_wa_* RPCs.
+    . RPCs (OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_progress.sql): ordelo_wa_status,
+      ordelo_wa_order_event_claim/finish, ordelo_wa_rich_claim, ordelo_wa_private_link_claim,
+      ordelo_wa_handover_claim; graph.py calls ordelo_wa_redeem_invitation (with its 'receipt' key),
+      ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc.
+    . RPC (OrdeloAgent notifications/ordelo_wa_receipt.sql): ordelo_wa_receipt_claim, at most once per order.
+    . Each claim resolves the subscription destination and its current chat thread (never a Python phone lookup).
+    . label() and render() are the owner wording table: the facts for the event SystemMessage and the fallback text.
+      Delivery says "preparing" only from rider_assigned (the kitchen waits for a rider, ADR 0015); accepted and
+      looking_for_rider say a rider is being assigned and give no time; a delivery pickup time is phrased as the
+      rider collecting from the restaurant (RIDER_PICKUP); collection is preparing from accepted.
+      The event SystemMessage asks the model to send label() unchanged, so the wording table is what customers read.
+      STOP_LINE and Track order appear only on the payment receipt (owner Q6).
+  Order event flow (Progress.order_event, plan agent-run-order-events.md P2):
+    . A wake first waits EVENT_SETTLE (4 s): the claim snapshots the current milestone, so a burst of writes (accept,
+      then its pickup time) sends one update and the later ticket claims as not due.
+    . The app-wide _event_lock covers only the ticket claim, so no customer waits on another's model call.
+    . Under runner.locked(sender): version guard (a late or replayed version changes nothing), linked-order
+      record and order page, then the payment receipt on the first paid claim (sent directly through a
+      ThreadedSender with Track order + STOP, reply_to_msg_id/order_number stored, receipt SystemMessage).
+      A receipt claim RPC error skips the receipt; a receipt send that raises ends the ticket unconfirmed.
+    . update_due: an agent run with only update_customer bound (graph.py). No send attempted -> one fallback label()
+      send, recorded. An attempted send that raised -> no fallback, ticket unconfirmed (ADR 0006, owner Q1).
+    . Not due: persist_only record, the model does not run (Q7).
+    . Terminal milestone: after the update, order_number/reply_to_msg_id are released when they name this order.
+    . finish(accepted) is True when a send returned (or for a not-due record); it always runs in finally.
+  Functions/Classes
+    . label, render, render_receipt, order_page, render_details, _wall, _order_start
+    . Progress (rpc, status, order_event, _order_event, order_page_url, details, _handover, _release)
 """
 
 import asyncio
 import hashlib
 import re
 import secrets
+from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 from loguru import logger
 
-TOKEN = re.compile(r"(?:^|\s)ORDELO-INV-([A-Za-z0-9_-]{43})(?=\s|$)")
-ME_TOKEN = re.compile(r"(?:^|\s)ORDELO-ME-([A-Za-z0-9_-]{43})(?=\s|$)")
-REFERENCE = re.compile(r"\b[A-Z0-9]{4}-[A-Z]{4}-\d+\b", re.IGNORECASE)
-QUESTION = re.compile(r"\b(status|where|when|ready|track|progress|address|refund|code|eta|items|rider|ordered|total|phone|details|receipt)\b", re.IGNORECASE)
+from ordelo_wa_agent.menu_card import send_url_card
+from ordelo_wa_agent.timing import PICKUP_ESTIMATE_STATES, WALL_TIME, order_timing
+
+
 PHONE = re.compile(r"[1-9][0-9]{6,14}")
+TOWN_SLUG = re.compile(r"[a-z0-9-]+")
 
 _LABELS = {
     "awaiting_payment": "Payment is still pending.",
-    "waiting_for_restaurant": "Payment is confirmed. We’re waiting for the restaurant.",
-    "preparing": "The restaurant is preparing your order.",
-    "rider_assigned": "A rider has been assigned.",
-    "on_its_way": "Your order is on its way.",
+    "waiting_for_restaurant": "Waiting for the restaurant to accept your order.",
+    "accepted": "The restaurant has accepted your order. We're assigning a rider and will keep you updated.",
+    "preparing": "The restaurant is preparing your food.",
+    "looking_for_rider": "The restaurant has accepted your order. We're assigning a rider and will keep you updated.",
+    "rider_assigned": "A rider has been assigned and the restaurant is preparing your food.",
+    "on_its_way": "Your rider has picked up your order and will be with you shortly.",
     "ready_for_collection": "Your order is ready to collect.",
     "delivered": "Your order was delivered.",
     "collected": "Your order was collected.",
     "cancelled": "Your order was cancelled.",
 }
+# Owner wording table (plans/ordelo-wa-conversation/in-progress-chat-fixes.md, fix 2, revised 8 Dec 2026). A delivery
+# kitchen starts cooking only once a rider is assigned (OrdeloAgent ADR 0015), so "preparing" is said for delivery
+# from rider_assigned; accepted/looking_for_rider say a rider is being assigned. A collection order in the kitchen
+# is preparing from accepted. Once a rider is assigned (or the kitchen is preparing) a delivery pickup time adds
+# RIDER_PICKUP, naming who collects from where (owner, 8 Dec 2026); accepted/looking_for_rider show no time.
+# Collection gets READY_AT instead.
+READY_AT = "Your order will be ready to collect at {time}."
+RIDER_PICKUP = " The rider will collect it from the restaurant at {time}."
+_RIDER_PICKUP_STATES = ("preparing", "rider_assigned")
+_KITCHEN_STATES = ("accepted", "preparing")
+_RIDER_CHANGED = {"rider_assigned": "A new rider has been assigned."}
+_REASONS = {
+    "no_rider": "Your order was cancelled because no rider was available.",
+    "restaurant_declined": "The restaurant couldn’t accept your order, so it was cancelled.",
+    "not_answered": "The restaurant didn’t confirm your order in time, so it was cancelled.",
+    "cancelled_by_restaurant": "The restaurant cancelled your order.",
+}
+_PAYMENT = {
+    "released": "Your payment hold has been released.",
+    "release_pending": "We’re releasing your payment hold.",
+    "refund_pending": "We’re arranging your refund.",
+    "refunded": "Your payment has been refunded.",
+}
 
-UNAVAILABLE = "I couldn’t check order updates right now. Please try again or check your private order page."
+EVENT_SETTLE = 4  # seconds a wake waits before claiming, so one accept sends one update (owner, 8 Dec 2026)
+UPDATED = "Your order has an update. Check your order page for details."
+STOP_LINE = "Reply STOP to stop updates."
+TRACK_BUTTON = "Track order"
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
+STOP_ALL = "Done. You won't get Ordelo marketing messages or order updates from this chat."
+STOP_FAILED = "Sorry, we couldn't process STOP just now. Please send STOP again in a minute."
 CODE = ("Your Ordelo code is {code}. Type it on the checkout page to use your saved details. "
         "Don't share it: Ordelo will never ask you for this code.")
-CODE_REFUSED = "This link has expired or can't be used right now. Go back to the checkout page and try again."
-DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to see your order details here. "
-                "Don't share it: Ordelo will never ask you for this code.")
+DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to get your private order link "
+                "here. Don't share it: Ordelo will never ask you for this code.")
 DETAILS_ON = "Order details are on for {order}:\n{details}"
+PRIVATE_LINK = ("Your private order page for {order}.\n"
+                "Anyone with this link can see your order and address, so don't forward it. It stops working if you "
+                "reply STOP.")
+PRIVATE_LINK_BUTTON = "Open order page"
+HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when your order arrives. "
+            "Ordelo will never ask you for it.")
+HANDOVER_STATES = ("rider_assigned", "on_its_way")
+
+
+def label(state: dict[str, Any], *, pickup: str | None = None) -> str:
+    """The customer sentence for one milestone. pickup is an already formatted time ("18:40 UK time")."""
+    name = state.get("state")
+    text = _LABELS.get(name, UPDATED)
+    if name == "accepted" and state.get("collection") is True:
+        text = _LABELS["preparing"]
+    if state.get("rider_changed") and name in _RIDER_CHANGED:
+        text = _RIDER_CHANGED[name]
+    if name == "cancelled":
+        text = _REASONS.get(state.get("reason"), text)
+        if state.get("payment") in _PAYMENT:
+            text += " " + _PAYMENT[state["payment"]]
+    if pickup and name in PICKUP_ESTIMATE_STATES | set(_KITCHEN_STATES) and isinstance(state.get("collection"), bool):
+        if state["collection"]:
+            text = READY_AT.format(time=pickup) if name in _KITCHEN_STATES else text
+        elif name in _RIDER_PICKUP_STATES:
+            text += RIDER_PICKUP.format(time=pickup)
+    return text
 
 
 def render(state: dict[str, Any]) -> str:
-    label = _LABELS[state["state"]]
-    pickup = state.get("pickup")
-    if pickup and re.fullmatch(r"[0-2][0-9]:[0-5][0-9]", pickup):
-        subject = "Collection" if state["collection"] else "Restaurant pickup"
-        label += f" {subject} estimate: {pickup} UK time."
-    return f"{state['order_number']} · {label}"
+    """A state this peer doesn't know yet (SQL applied before the peer) still renders, generically.
+    The milestone's pickup is a London wall-clock "HH:MM" from the SQL projection."""
+    return f"{state['order_number']} · {label(state, pickup=_wall(state))}"
+
+
+def render_receipt(receipt: dict[str, Any]) -> str:
+    """Render only the receipt fields already authorised by the database claim."""
+    from restaurant_agent_runtime.services.order_management.food_order_reciept import _format_order_item_lines
+
+    lines = [f"Order {receipt['order_number']}", str(receipt.get("restaurant") or "Restaurant"),
+             str(receipt.get("mode") or "").capitalize()]
+    if receipt.get("kind") == "full":
+        lines.extend(_format_order_item_lines(receipt.get("items") or []))
+        for key, title in (("service_charge", "Service charge"), ("delivery_fee", "Delivery fee"),
+                           ("small_order_fee", "Small order fee")):
+            if receipt.get(key) is not None:
+                lines.append(f"{title}: £{float(receipt[key]):.2f}")
+        if receipt.get("final_order_value") is not None:
+            lines.append(f"Payment received (hold placed): £{float(receipt['final_order_value']):.2f}")
+    else:
+        lines.append(label({"state": receipt.get("state")}))
+    lines.append(STOP_LINE)
+    return "\n".join(lines)
+
+
+def order_page(base: str, town: str, order_number: str) -> str:
+    """The order status page the customer lands on after checkout (restaurant-frontend /town/{town}/orders/{n})."""
+    return f"{base.rstrip('/')}/town/{quote(town, safe='')}/orders/{quote(order_number, safe='')}"
 
 
 def render_details(details: dict[str, Any] | None) -> str:
@@ -66,85 +170,226 @@ def render_details(details: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+def _wall(state: dict[str, Any]) -> str | None:
+    pickup = state.get("pickup")
+    return f"{pickup} UK time" if isinstance(pickup, str) and WALL_TIME.fullmatch(pickup) else None
+
+
+def _order_start(claim: dict) -> str:
+    return (
+        f"This conversation started from an update on order {claim['order_number']}; "
+        "the customer's earlier chat is in a closed thread"
+    )
+
+
 class Progress:
-    def __init__(self, db: Any, wa: Any) -> None:
-        self._db = db
-        self._wa = wa
+    def __init__(self, db: Any, wa: Any, storefront: Any) -> None:
+        self.db, self.wa, self.storefront = db, wa, storefront
+        # A7 (narrowed in P2): one app-level lock (single worker) serialises ticket claims only. The version guard,
+        # receipt, model run and sends run under the conversation's sender lock, so a later version that overtakes an
+        # earlier one makes the earlier one a no-op (finished unconfirmed, nothing sent).
+        self._event_lock = asyncio.Lock()
 
-    async def _rpc(self, name: str, **params: Any) -> Any:
-        return await asyncio.to_thread(lambda: self._db.rpc(name, params).execute().data)
+    async def rpc(self, name: str, **params: Any) -> Any:
+        return await asyncio.to_thread(lambda: self.db.rpc(name, params).execute().data)
 
-    async def reply(self, intent: str, sender: str, text: str) -> str | None:
-        if not PHONE.fullmatch(sender):
+    async def status(self, sender: str, order_number: str | None, *, now: datetime | None = None) -> dict:
+        rows = await self.rpc("ordelo_wa_status", p_sender=sender, p_order_number=order_number)
+        if not rows:
+            return {"message": NO_ACCESS}
+        if now is not None:
+            orders = []
+            for row in rows:
+                timing = order_timing(row, now)
+                collection = row.get("collection")
+                raw_timing = row.get("timing")
+                has_pickup_timestamp = isinstance(raw_timing, dict) and raw_timing.get("pickup_at") is not None
+                # A dated pickup instant wins over the milestone's wall-clock time; an invalid one shows no time.
+                reply = label(row, pickup=timing.get("pickup_at") if has_pickup_timestamp else _wall(row))
+                orders.append({
+                    "order_number": row["order_number"],
+                    "progress": f"{row['order_number']} · {reply}",
+                    "reply": reply,
+                    "state": row.get("state") if row.get("state") in _LABELS else None,
+                    "mode": ("collection" if collection else "delivery") if isinstance(collection, bool) else None,
+                    "timing": timing,
+                })
+            return {"orders": orders}
+        return {"orders": [
+            {"order_number": row["order_number"], "progress": render(row),
+             "details": render_details(row.get("details"))}
+            for row in rows
+        ]}
+
+    async def order_event(self, ticket: str, runner: Any) -> None:
+        """Settle, then claim under the app lock; serialize each conversation independently. The claim snapshots the
+        milestone at claim time, so waiting EVENT_SETTLE seconds first folds a burst of writes (accept, then its pickup
+        time two seconds later) into one update; the later ticket then claims as not due."""
+        if EVENT_SETTLE:
+            await asyncio.sleep(EVENT_SETTLE)
+        async with self._event_lock:
+            claim = await self.rpc("ordelo_wa_order_event_claim", p_ticket=ticket)
+        if not claim or claim.get("result") != "claimed":
+            return
+        handover = await self._order_event(ticket, runner, claim)
+        if handover:
+            await self._handover(ticket, runner)
+
+    async def _order_event(self, ticket: str, runner: Any, claim: dict) -> bool:
+        from langchain_core.messages import SystemMessage
+        from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
+        from ordelo_wa_agent.runner import THREAD_ID
+        from ordelo_wa_agent.send import ThreadedSender
+
+        accepted = False
+        handover = False
+        thread_id, sender = claim["chat_thread_id"], claim["destination"]
+        try:
+            if not THREAD_ID.fullmatch(thread_id) or not PHONE.fullmatch(sender):
+                return False
+            async with runner.locked(sender):
+                state = await runner.snapshot(thread_id)
+                order_number = claim["order_number"]
+                orders = dict(state.get("linked_orders") or {})
+                version = claim["version"]
+                if version <= orders.get(order_number, {}).get("version", 0):
+                    return False
+                milestone = claim["milestone"]
+                orders[order_number] = order_record(order_number, milestone, version, claim["subscription_id"])
+                updates = {"linked_orders": orders, "retain_thread": retain_orders(orders)}
+                pages = dict(state.get("order_pages") or {})
+                if order_number not in pages and (url := await self.order_page_url(claim)):
+                    pages[order_number] = url
+                    updates["order_pages"] = pages
+                if claim.get("thread_started"):
+                    updates["welcomed"] = True
+                try:
+                    receipt = await self.rpc("ordelo_wa_receipt_claim", p_ticket=ticket)
+                except Exception as exc:  # nothing was claimed or sent; the update still goes
+                    logger.warning("ordelo_wa: receipt claim failed error_type={}", type(exc).__name__)
+                    receipt = None
+                if isinstance(receipt, dict) and receipt.get("result") == "claimed":
+                    receipt_text = render_receipt(receipt)
+                    receipt_sender = ThreadedSender(self.wa, state)
+                    try:
+                        if pages.get(order_number):
+                            sent = await send_url_card(receipt_sender, to=sender, url=pages[order_number],
+                                                       body=receipt_text, title=TRACK_BUTTON)
+                        else:
+                            sent = await receipt_sender.send_message(to=sender, text=receipt_text)
+                    except Exception as exc:  # ambiguous attempt (ADR 0006): no update follows, unconfirmed
+                        logger.warning("ordelo_wa: receipt send failed error_type={}", type(exc).__name__)
+                        return False
+                    updates.update(order_number=order_number, reply_to_msg_id=getattr(sent, "id", None))
+                    await runner.run(RunContext(sender, thread_id), persist_only=True,
+                                     message=SystemMessage(content=f"Payment receipt sent: {receipt_text}"),
+                                     state_update_dict=updates)
+                    state = {**state, **updates}
+                    updates = {}
+                open_count = sum(1 for order in orders.values() if order["flags"]["open"])
+                text = label(milestone, pickup=_wall(milestone))
+                if open_count > 1:
+                    text = f"{order_number} · {text}"
+                event_keys = ", ".join(item["event_key"] for item in claim["events"])
+                history = f"Order event ({'collection' if milestone.get('collection') else 'delivery'}): {text}"
+                if event_keys:
+                    history += f" Recorded events: {event_keys}."
+                if claim.get("thread_started"):
+                    history = f"{_order_start(claim)}. {history}"
+                sender_adapter = ThreadedSender(self.wa, state, event=True)
+                context = RunContext(sender, thread_id, wa_client=sender_adapter,
+                                     event={"order_number": order_number, "version": version,
+                                            "milestone": milestone} if claim["update_due"] else None)
+                if claim["update_due"]:
+                    try:
+                        await runner.run(context, message=SystemMessage(content=history + " Call update_customer once with this wording unchanged."),
+                                         state_update_dict=updates)
+                    except Exception as exc:
+                        logger.warning("ordelo_wa: event run failed error_type={}", type(exc).__name__)
+                    if not sender_adapter.attempted:
+                        await sender_adapter.send_message(to=sender, text=text)
+                        await runner.run(RunContext(sender, thread_id), persist_only=True,
+                                         message=SystemMessage(content=f"Already sent to the customer: {text}"))
+                    accepted = sender_adapter.returned
+                else:
+                    await runner.run(context, message=SystemMessage(content=history), persist_only=True,
+                                     state_update_dict=updates)
+                    accepted = True
+                if (milestone.get("state") in {"delivered", "collected", "cancelled"}
+                        and state.get("order_number") in (None, order_number)):
+                    # Q12: release the current-order pair after the terminal update; another order's pair is kept.
+                    await runner.run(RunContext(sender, thread_id), persist_only=True,
+                                     state_update_dict={"order_number": None, "reply_to_msg_id": None,
+                                                        "retain_thread": retain_orders(orders)})
+                handover = milestone.get("state") in HANDOVER_STATES
+        finally:
+            await self.rpc("ordelo_wa_order_event_finish", p_ticket=ticket, p_accepted=accepted)
+        return handover
+
+    async def order_page_url(self, claim: dict) -> str | None:
+        """The order-page URL on any claimed ticket once payment is complete (a state past awaiting_payment), so an
+        invitation-bound chat also gets it; else None. The claim carries the frontend town slug as top-level `town`."""
+        town = claim.get("town")
+        if ((claim.get("milestone") or {}).get("state") in (None, "awaiting_payment")
+                or not isinstance(town, str) or not TOWN_SLUG.fullmatch(town)):
             return None
         try:
-            if intent == "stop":
-                await self._rpc("ordelo_wa_stop", p_sender=sender)
-                return STOP
-            if intent == "saved_details":
-                # S1a: the code goes only to this chat, so a forged sender claim never sees it.
-                match = ME_TOKEN.search(text)
-                if not match:
-                    return CODE_REFUSED
-                code = f"{secrets.randbelow(10**6):06d}"
-                claimed = await self._rpc(
-                    "ordelo_wa_profile_check_claim",
-                    p_token_hash=hashlib.sha256(match[1].encode()).hexdigest(), p_sender=sender,
-                    p_code_hash=hashlib.sha256(code.encode()).hexdigest(),
-                )
-                return CODE.format(code=code) if claimed else CODE_REFUSED
-            if intent == "invitation":
-                match = TOKEN.search(text)
-                if not match:
-                    return "This update link has expired or already been used. Open your order page for a fresh link."
-                state = await self._rpc(
-                    "ordelo_wa_redeem_invitation",
-                    p_invite_hash=hashlib.sha256(match[1].encode()).hexdigest(), p_sender=sender,
-                )
-                if not state:
-                    return "This update link has expired or already been used. Open your order page for a fresh link."
-                return f"Updates are on. Reply STOP to turn them off.\n{render(state)}"
-            if REFERENCE.search(text) or QUESTION.search(text):
-                match = REFERENCE.search(text)
-                rows = await self._rpc("ordelo_wa_status", p_sender=sender, p_order_number=match[0].upper() if match else None)
-                if not rows:
-                    return NO_ACCESS
-                parts = [render(row) + ("\n" + render_details(row["details"]) if row.get("details") else "") for row in rows]
-                footer = ("Your address and delivery code are on your order page." if any(r.get("details") for r in rows)
-                          else "For private details, open your order page.")
-                return "\n".join(parts) + "\n" + footer
+            base = await self.storefront.base()
         except Exception as exc:
-            logger.warning("ordelo_wa: progress lookup failed error_type={}", type(exc).__name__)
-            return UNAVAILABLE
-        return None
+            logger.warning("ordelo_wa: order page unavailable error_type={}", type(exc).__name__)
+            return None
+        return order_page(base, town, claim["order_number"])
 
-    async def deliver(self, ticket: str) -> None:
-        state = await self._rpc("ordelo_wa_claim", p_ticket=ticket)
-        if not state:
-            return
-        accepted = False
-        try:
-            await self._wa.send_message(to=state["destination"], text=render(state))
-            accepted = True
-        except Exception as exc:
-            logger.warning("ordelo_wa: provider attempt unconfirmed error_type={}", type(exc).__name__)
-        finally:
-            await self._rpc("ordelo_wa_finish", p_ticket=ticket, p_accepted=accepted)
-        logger.info("ordelo_wa: order={} provider_accepted={}", state["order_number"], accepted)
-
-    async def details(self, ticket: str) -> None:
-        """S3 wake: send the code for a new check, or the one-time summary after the page verified it."""
+    async def details(self, ticket: str, runner: Any) -> None:
         code = f"{secrets.randbelow(10**6):06d}"
-        claim = await self._rpc("ordelo_wa_rich_claim", p_ticket=ticket,
-                                p_code_hash=hashlib.sha256(code.encode()).hexdigest())
-        if not claim:
-            return
-        if claim.get("kind") == "code":
-            text = DETAILS_CODE.format(order=claim["order_number"], code=code)
-        else:
-            text = DETAILS_ON.format(order=claim["order_number"], details=render_details(claim.get("details")))
+        claim = await self.rpc("ordelo_wa_rich_claim", p_ticket=ticket,
+                               p_code_hash=hashlib.sha256(code.encode()).hexdigest())
+        if claim:
+            if claim["kind"] == "code":
+                await self._release(runner, claim, "check_code", code)
+                return
+            await self._release(runner, claim, "summary", render_details(claim.get("details")))
         try:
-            await self._wa.send_message(to=claim["destination"], text=text)
+            base = await self.storefront.base()
         except Exception as exc:
-            logger.warning("ordelo_wa: details send unconfirmed error_type={}", type(exc).__name__)
-        logger.info("ordelo_wa: details order={} kind={}", claim["order_number"], claim.get("kind"))
+            logger.warning("ordelo_wa: private link unavailable error_type={}", type(exc).__name__)
+        else:
+            token = secrets.token_urlsafe(32)
+            claim = await self.rpc("ordelo_wa_private_link_claim", p_ticket=ticket,
+                                   p_token_hash=hashlib.sha256(token.encode()).hexdigest())
+            if claim:
+                await self._release(runner, claim, "order_page", f"{base.rstrip('/')}/o/{token}")
+        await self._handover(ticket, runner)
+
+    async def _handover(self, ticket: str, runner: Any) -> None:
+        claim = await self.rpc("ordelo_wa_handover_claim", p_ticket=ticket)
+        if (claim and re.fullmatch(r"[0-9]{1,8}", str(claim.get("code") or ""))):
+            await self._release(runner, claim, "handover_code", str(claim["code"]))
+
+    async def _release(self, runner: Any, claim: dict, kind: str, value: str) -> None:
+        from langchain_core.messages import SystemMessage
+
+        from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
+        from ordelo_wa_agent.runner import THREAD_ID
+
+        thread_id, sender = claim.get("chat_thread_id"), claim.get("destination")
+        if not THREAD_ID.fullmatch(thread_id or "") or not PHONE.fullmatch(sender or ""):
+            return
+        order = claim["order_number"]
+        async with runner.locked(sender):
+            state = await runner.snapshot(thread_id)
+            details = dict(state.get("private_details") or {})
+            details[order] = {**details.get(order, {}), kind: value}
+            updates = {"private_details": details}
+            message = None
+            if claim.get("thread_started"):
+                updates["welcomed"] = True
+                orders = dict(state.get("linked_orders") or {})
+                if "milestone" in claim and order not in orders:
+                    orders[order] = order_record(order, claim["milestone"])
+                    updates.update(linked_orders=orders, retain_thread=retain_orders(orders))
+                message = SystemMessage(content=_order_start(claim))
+            await runner.run(
+                RunContext(sender, thread_id, private_kind=kind, private_order=order), persist_only=True,
+                message=message, state_update_dict=updates,
+            )

@@ -1,0 +1,915 @@
+"""Ordelo's app-owned conversation, scoped tools and deterministic event actions.
+    . Depends on LangGraph/LangChain, pywa buttons, RT CallbackButtonData and RT agent_harness.update_customer
+      (imported as is: ADR 0029 amendment), and the peer's progress, messages, consent, menu and timing modules.
+    . Customer turns: START routes by RunContext to redeem (token turn, ends the turn), callback, status_button,
+      validate_menu/send_menu, send_private_details or the model; the model binds only the customer tools.
+    . A paid invitation's redeem sends the payment receipt as a Track order card when the receipt carries the
+      checkout town (Progress.order_page_url), else as a Find order card.
+    . Order-event turns (context.event, P2): START -> model, which binds only update_customer, forces one call and
+      strips RT "/DoNotRespond:" messages; update_customer sends through RunContext.wa_client (the ThreadedSender)
+      and ends the run with Command(goto=END). With no call the model node returns {} and progress.py sends the
+      fallback. update_customer is never bound, nor kept if hallucinated, on a customer turn.
+    . Every model call is bounded by MODEL_TIMEOUT (20 s), so the event fallback (owner Q1) fires promptly.
+    . AgentState carries the SFCS-shaped current order pair order_number and reply_to_msg_id (Q4, Q11, Q12).
+    . After the payment receipt, customer replies and status answers are plain text quoting it (reply_to_msg_id):
+      WhatsApp drops the quote bubble on a URL card, and Track order lives on the receipt (Q6).
+  Functions/Classes
+    . LinkedOrder, AgentState, RunContext, ConversationActions
+    . display_name, order_record, retain_orders, in_progress, open_order, tracked_order, button_payload
+    . customer_input, build_graph, _tools
+  Key Functions:
+    . build_graph - nodes model, tools, redeem, callback, validate_menu, send_menu, status_button,
+      send_private_details and their routing (start, next_after_*)
+    . ConversationActions.text_reply / menu / track_card / find_order / status / stop_card / private_send - the
+      deterministic send seams, all through context.wa_client when set
+"""
+
+import asyncio
+import hashlib
+import json
+import re
+import secrets
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, Literal, TypedDict
+from zoneinfo import ZoneInfo
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode, ToolRuntime
+from langgraph.runtime import Runtime
+from langgraph.types import Command
+from loguru import logger
+from pywa.types import Button
+
+from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
+from restaurant_agent_runtime.rest_agent.agents.agent_harness import update_customer
+
+from ordelo_wa_agent import messages, progress
+from ordelo_wa_agent.consent import ConsentIssuer, EXPIRED, NO_ACK, YES_ACK, token_hash
+from ordelo_wa_agent.discovery import DiscoveryChoice
+from ordelo_wa_agent.menu_navigation import (
+    HINT_TTL,
+    MENU_TITLES,
+    MENU_TTL,
+    MenuAction,
+    MenuCallback,
+    MenuCard,
+    matches_card,
+)
+from ordelo_wa_agent.menu_card import send_menu_card, send_url_card
+
+from ordelo_wa_agent.timing import resolve_london_time
+
+NO_RESPONSE = "/DoNotRespond"
+MODEL_TIMEOUT = 20  # seconds; bounds every model call, so the order-event fallback (Q1) fires promptly
+WELCOME_SEED = "ordelo-welcome-seed"
+TERMINAL = {"delivered", "collected", "cancelled"}
+_NAME_BLOCKED = re.compile(r"\d{3,}|https?:|www\.|@|[<>{}\[\]*_~`|\\]", re.I)  # phone-like digit runs only
+STOP_REQUEST = re.compile(
+    r"\b(?:unsubscribe|(?:stop|cancel|turn off|disable)\s+(?:my\s+|the\s+|order\s+)?updates|"
+    r"(?:stop|don't|do not|no more)\b.{0,45}\b(?:messag\w*|notifications?|marketing|updates))\b", re.I,
+)
+TOKEN = re.compile(r"\bORDELO-(INV|ME)-([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])", re.I)
+TOKEN_MARKER = re.compile(r"\bORDELO-(?:INV|ME)-\S*", re.I)
+GREETING_ONLY = re.compile(r"^(?:(?:hi+|hey+|hello|hiya|good (?:morning|afternoon|evening))"
+                           r"(?:[ ,]+ordelo)?[.!? ]*|👋)$", re.I)
+POSTCODE_IN_TEXT = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b", re.I)
+
+PROMPT = """You are the Ordelo WhatsApp assistant. Help customers browse local restaurants and get order updates.
+Use tools for facts about restaurants, menus, hours, ordering eligibility and order progress. Never guess facts.
+Use the server's London time. For elapsed time, placement, pickup, arrival, or progress follow-ups call order_status
+again. Quote calculated facts and use the latest state. Never ask the customer for their clock, placement instant
+or arithmetic. For delivery orders without an arrival estimate say only 'I don't have an arrival time yet.' Never
+mention riders or delivery for collection orders. For order progress use the returned reply wording; quote payment
+and elapsed-time facts only when the customer asks for them.
+For current ability to place a delivery or collection order use order_eligibility. For venue opening, use opening_hours.
+If order_status returns several authorized orders, ask which order using the returned references and available dates
+or modes. A correction such as "the collection" should reselect from the currently authorized orders. Use
+all_orders=true to reconsider a previous selection. If access is unavailable, say so briefly with send_options; the
+app attaches the order finder. Never infer access or reveal a code, address or private link. Do not offer to reorder or copy a basket.
+Use an action tool for the reply. On a new chat call send_welcome_message after any factual lookups needed to answer
+the opening question. Supply only the compact factual answer, without another greeting or updates disclosure.
+Use send_menu_link for a new-order menu or shopping location. Supply town only when the customer explicitly states
+or chooses a shopping location. A question about a branch, town, or old order by itself does not change that location.
+Named restaurants can be discussed using verified facts. All shopping buttons open the relevant town or picker;
+never ask the customer to pick a restaurant in chat or claim that a menu button opens a particular branch.
+Never put URLs, credentials, or verification codes into conversational answers.
+For an explicit request to stop updates use confirm_stop. Do not stop for a timing question or a negated request.
+For stale-thread requests call capture_marketing_consent if ask_for_consent is true, else terminate_conversation.
+Only call lifecycle tools on a stale-thread request. Order events and payment receipts provide facts. On an
+order-event turn call update_customer once with the supplied wording unchanged, then end the turn.
+Call update_customer only when a system message in this exact turn supplies the order event, never in response to a
+customer's own message, and never by reusing an earlier order event still visible in the conversation.
+The customer may supply a postcode separately; an eligibility tool receives it without a model argument.
+While an order is open, never offer a menu or start another order; answer about the current order only.
+Style: write one or two short sentences. State only the status and the next time the customer can act on. Never
+explain why. Never describe internals such as riders for collection orders, dispatch, threads, tools or states. Never
+mention anything that does not apply to this order. Never justify an answer with "since", "because" or "as this is".
+If the customer asks about a rider or delivery for a collection order, answer only with the collection status.
+Example: Q "When can I collect it? Is a rider coming?" Good: "Your order is ready to collect now."
+Bad: "No rider is coming since this is a collection order."
+"""
+
+
+class LinkedOrder(TypedDict):
+    order_number: str
+    milestone: dict
+    version: int
+    subscription_id: str | None
+    flags: dict[str, bool]
+
+
+class AgentState(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]
+    wa_name: str
+    welcomed: bool
+    retain_thread: bool
+    ask_for_consent: bool
+    linked_orders: dict[str, LinkedOrder]
+    saved_details: dict[str, str]
+    private_details: dict[str, dict[str, str]]
+    pending_stop: dict
+    consent_prompt_until: float
+    menu_open_card: MenuCard | None
+    menu_location_card: MenuCard | None
+    location_request: dict
+    shopping_town: str | None
+    shopping_hint: dict
+    selected_order: str | None
+    order_pages: dict[str, str]
+    order_number: str | None
+    reply_to_msg_id: str | None
+
+
+@dataclass
+class RunContext:
+    """Per-run graph context. Customer identifiers and one-use credentials are excluded from repr (logs)."""
+
+    sender: str = field(repr=False)
+    thread_id: str
+    postcode: str | None = field(default=None, repr=False)
+    pin: Any = field(default=None, repr=False)
+    token_kind: str | None = None
+    token: str | None = field(default=None, repr=False)
+    now: datetime = field(default_factory=lambda: datetime.now(UTC))
+    menu_callback: MenuCallback | None = field(default=None, repr=False)
+    menu_intent: MenuAction | Literal["postcode", "pin"] | None = None
+    check_status: bool = False
+    check_order: str | None = None
+    stop_scope: Literal["order", "all"] | None = None
+    callback: CallbackButtonData | None = field(default=None, repr=False)
+    callback_context: str | None = field(default=None, repr=False)
+    stale: bool = False
+    private_kind: str | None = None
+    private_order: str | None = None
+    wa_client: Any = field(default=None, repr=False)
+    event: Any = None
+
+    @property
+    def recipient(self):
+        return self.sender
+
+    offer_finder: bool = False  # set for this turn when order_status found no access; text_reply offers Find order
+
+
+# Typed so LangChain's tool-input validation knows the context type: an untyped ToolRuntime declares context as None,
+# and pydantic then warns with the whole RunContext (including the sender) in the message on every tool call.
+Rt = ToolRuntime[RunContext, Any]
+
+
+def display_name(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    name = " ".join("".join(ch for ch in raw if unicodedata.category(ch)[0] != "C").split())
+    if not name or len(name) > 40 or _NAME_BLOCKED.search(name) or not any(ch.isalpha() for ch in name):
+        return None
+    return name
+
+
+def order_record(order_number: str, milestone: dict, version: int = 0,
+                 subscription_id: str | None = None) -> LinkedOrder:
+    state = milestone.get("state")
+    return {
+        "order_number": order_number, "milestone": milestone, "version": version,
+        "subscription_id": subscription_id,
+        "flags": {
+            "open": state not in TERMINAL, "collection": bool(milestone.get("collection")),
+            "rider_assigned": state in progress.HANDOVER_STATES, "rider_changed": bool(milestone.get("rider_changed")),
+            "on_its_way": state == "on_its_way", "ready_for_collection": state == "ready_for_collection",
+        },
+    }
+
+
+def retain_orders(orders: dict[str, LinkedOrder]) -> bool:
+    return any(order["flags"]["open"] for order in orders.values())
+
+
+def in_progress(state: AgentState) -> bool:
+    """Owner decision: an order is in progress while the checkpoint retains the thread (no extra DB read)."""
+    return state.get("retain_thread") is True
+
+
+def open_order(state: AgentState) -> LinkedOrder | None:
+    """The selected open order, else the first open linked order."""
+    orders = state.get("linked_orders") or {}
+    selected = orders.get(state.get("selected_order") or "")
+    if selected and selected["flags"]["open"]:
+        return selected
+    return next((order for order in orders.values() if order["flags"]["open"]), None)
+
+
+def tracked_order(state: AgentState) -> str | None:
+    """The order a Track order button may open: the selected open order, else the only open order."""
+    orders = state.get("linked_orders") or {}
+    selected = orders.get(state.get("selected_order") or "")
+    if selected and selected["flags"]["open"]:
+        return selected["order_number"]
+    open_orders = [number for number, order in orders.items() if order["flags"]["open"]]
+    return open_orders[0] if len(open_orders) == 1 else None
+
+
+def button_payload(action: str, **data: str) -> str:
+    return CallbackButtonData(action=action, **data).model_dump_json()
+
+
+class ConversationActions:
+    def __init__(self, wa, links, storefront, discovery, progress_service, model, *, clock):
+        self.wa = wa
+        self.links = links
+        self.storefront = storefront
+        self.discovery = discovery
+        self.progress = progress_service
+        self.model = model
+        self.clock = clock
+        self.threads = None
+
+    async def menu_buttons(self, context: RunContext, text: str, *names: MenuAction) -> MenuCard | None:
+        callbacks = [MenuCallback.issue(name) for name in names]
+        sent = await (context.wa_client or self.wa).send_message(
+            to=context.sender, text=text,
+            buttons=[Button(title=MENU_TITLES[data.action], callback_data=data.model_dump_json())
+                     for data in callbacks],
+        )
+        message_id = getattr(sent, "id", None)
+        if message_id:
+            return {"context": message_id, "expires": context.now.timestamp() + MENU_TTL,
+                    "tokens": {data.action: token_hash(data.token).hex() for data in callbacks}}
+        return None
+
+    async def text_reply(self, context: RunContext, state: AgentState, text: str, *,
+                         check_status: bool = False) -> AgentState:
+        """Seam 1: while an order is in progress, never Open menu. After the payment receipt (reply_to_msg_id) the
+        reply is plain text quoting it, since WhatsApp shows no quote on a URL card and the receipt carries Track
+        order (Q6); before it, Track order when the page is known, else Check status."""
+        if in_progress(state) and state.get("reply_to_msg_id"):
+            await (context.wa_client or self.wa).send_message(to=context.sender, text=text)
+            return {}
+        if in_progress(state):
+            url = (state.get("order_pages") or {}).get(tracked_order(state) or "")
+            if url:
+                await self.track_card(context, url, text)
+                return {}
+            check_status = True
+        if check_status:
+            await (context.wa_client or self.wa).send_message(
+                to=context.sender, text=text,
+                buttons=[Button(title="Check status", callback_data=button_payload("/OrdeloOption", label="Check status"))],
+            )
+            return {}
+        if context.offer_finder:
+            await self.find_order(context, text)  # after a no-access status: Find order instead of Open menu
+            return {}
+        return {"menu_open_card": await self.menu_buttons(context, text, "open_menu")}
+
+    async def track_card(self, context: RunContext, url: str, text: str) -> None:
+        await send_url_card(context.wa_client or self.wa, to=context.sender, url=url, body=text, title=progress.TRACK_BUTTON)
+
+    async def town(self, value: str):
+        try:
+            return await self.discovery.shopping_town(value) if self.discovery else None
+        except Exception as exc:
+            logger.warning("ordelo_wa: catalogue town unavailable error_type={}", type(exc).__name__)
+            return None
+
+    async def saved_town(self, sender: str):
+        try:
+            town = await self.progress.rpc("ordelo_wa_profile_town", p_sender=sender)
+        except Exception as exc:
+            logger.warning("ordelo_wa: saved town unavailable error_type={}", type(exc).__name__)
+            return None
+        return await self.town(town) if isinstance(town, str) and town else None
+
+    async def menu(self, context: RunContext, state: AgentState, *, town: str | None = None,
+                   answer: str = "", welcome: str = "", picker: bool = False) -> AgentState:
+        if in_progress(state):
+            # Seam 2: every menu path ends here; no hint, town lookup or menu card while an order is open.
+            order = open_order(state)
+            mode = "collection" if order and order["flags"]["collection"] else "delivery"
+            refusal = messages.ORDER_IN_PROGRESS.format(mode=mode)
+            return await self.text_reply(context, state, "\n\n".join(filter(None, (welcome, answer, refusal))))
+        updates: AgentState = {"menu_location_card": None}
+        hint = None
+        resolved = None
+        postcode_picker = False
+        request = state.get("location_request")
+        if request:
+            updates["location_request"] = {**request, "used": True}
+        if picker:
+            pass
+        elif context.postcode or context.menu_intent in {"pin", "postcode"}:
+            hint = await self.links.create_hint(context.postcode)
+            picker, postcode_picker = True, not hint
+            updates.update(shopping_town=None, shopping_hint={
+                "token": hint, "expires": context.now.timestamp() + HINT_TTL,
+            })
+        elif town:
+            resolved = await self.town(town)
+            updates.update(shopping_town=resolved.town_slug if resolved else None, shopping_hint={})
+            picker = resolved is None
+        elif stored_hint := state.get("shopping_hint"):
+            if stored_hint.get("expires", 0) > context.now.timestamp():
+                hint = stored_hint.get("token")
+            picker, postcode_picker = not hint, not hint
+        elif stored_town := state.get("shopping_town"):
+            resolved = await self.town(stored_town)
+        else:
+            resolved = await self.saved_town(context.sender)
+
+        body = "\n\n".join(part for part in (welcome, answer) if part)
+        if not (picker or hint or resolved):
+            text = "\n\n".join(filter(None, (body, messages.LOCATION_CHOICES)))
+            updates["menu_location_card"] = await self.menu_buttons(context, text, "share_location", "browse_towns")
+            return updates
+
+        link = await self.links.build(context.sender, town=resolved, hint=hint, postcode_picker=postcode_picker)
+        if link is None:
+            await (context.wa_client or self.wa).send_message(to=context.sender, text="\n\n".join(filter(None, (body, messages.ENTRY_UNAVAILABLE))))
+            return updates
+        try:
+            image = await self.storefront.menu_image()
+        except Exception:
+            image = None
+        text = "\n\n".join(filter(None, (body, link.menu_line())))
+        await send_menu_card(context.wa_client or self.wa, to=context.sender, url=link.url, body=text + ("" if welcome else link.note),
+                             image=image)
+        return updates
+
+    async def find_order(self, context: RunContext, body: str = messages.ORDER_FINDER) -> None:
+        """The Find order card, attached deterministically after a no-access status (never a model tool)."""
+        try:
+            url = await self.storefront.order_finder()
+        except Exception:
+            await (context.wa_client or self.wa).send_message(to=context.sender, text=body)
+        else:
+            await send_url_card(context.wa_client or self.wa, to=context.sender, url=url, body=body, title="Find order")
+
+    async def status(self, context: RunContext, state: AgentState, order_number: str | None = None,
+                     *, all_orders: bool = False) -> tuple[dict, AgentState]:
+        scope = order_number or (None if all_orders else state.get("selected_order"))
+        result = await self.progress.status(context.sender, scope, now=context.now)
+        orders = result.get("orders") or []
+        if scope and (len(orders) != 1 or orders[0]["order_number"] != scope):
+            return {"message": progress.NO_ACCESS}, {"selected_order": None}
+        authorized = orders[0]["order_number"] if len(orders) == 1 else None
+        return result, {"selected_order": authorized}
+
+    async def stop_card(self, context: RunContext, scope: Literal["order", "all"]) -> dict:
+        yes, no = secrets.token_urlsafe(18), secrets.token_urlsafe(18)
+        subject = "order updates and marketing messages" if scope == "all" else "order updates"
+        sent = await (context.wa_client or self.wa).send_message(
+            to=context.sender, text=f"Do you want to stop Ordelo {subject}?",
+            buttons=[Button(title=label, callback_data=button_payload("/OrdeloStop", token=token))
+                     for label, token in (("Yes", yes), ("No", no))],
+        )
+        return {"scope": scope, "yes": token_hash(yes).hex(), "no": token_hash(no).hex(),
+                "context": getattr(sent, "id", None), "expires": time.time() + 86400}
+
+    async def private_send(self, context: RunContext, state: AgentState) -> str:
+        order, kind = context.private_order, context.private_kind
+        value = state["private_details"][order][kind]
+        if kind == "order_page":
+            await send_url_card(context.wa_client or self.wa, to=context.sender, url=value, body=progress.PRIVATE_LINK.format(order=order),
+                                title=progress.PRIVATE_LINK_BUTTON)
+        else:
+            template = {"check_code": progress.DETAILS_CODE, "summary": progress.DETAILS_ON,
+                        "handover_code": progress.HANDOVER}[kind]
+            await (context.wa_client or self.wa).send_message(to=context.sender, text=template.format(order=order, code=value, details=value))
+        return NO_RESPONSE
+
+
+def _tools(actions: ConversationActions) -> list:
+    async def lookup(runtime: Rt, operation: str, **kwargs) -> dict:
+        if actions.discovery is None:
+            return {"error": "unavailable"}
+        try:
+            context = runtime.context
+            if operation == "eligibility" and context.pin is not None and not context.postcode:
+                context.postcode = await actions.links.locate(
+                    getattr(context.pin, "latitude", None), getattr(context.pin, "longitude", None),
+                )
+            return await actions.discovery.read(DiscoveryChoice(operation=operation, **kwargs),
+                                                postcode=context.postcode)
+        except Exception as exc:
+            logger.warning("ordelo_wa: storefront lookup failed error_type={}", type(exc).__name__)
+            return {"error": "unavailable"}
+
+    @tool
+    async def list_towns(runtime: Rt) -> dict:
+        """List towns in the Ordelo public storefront."""
+        return await lookup(runtime, "list_towns")
+
+    @tool
+    async def restaurants_in_town(runtime: Rt, town: str) -> dict:
+        """List restaurants in the named town."""
+        return await lookup(runtime, "restaurants_in_town", town_slug=town)
+
+    @tool
+    async def search_menu(runtime: Rt, query: str, restaurant: str | None = None, town: str | None = None) -> dict:
+        """Find menu items. Give a restaurant (code such as BNAT, or its name) or a town; one call is enough."""
+        return await lookup(runtime, "search_menu", town_slug=town, query=query, rest_ref=restaurant)
+
+    @tool
+    async def opening_hours(runtime: Rt, restaurant: str, local_date: str | None = None, town: str | None = None,
+                            local_time: str | None = None, mode: Literal["delivery", "collection"] | None = None,
+                            in_minutes: int | None = None) -> dict:
+        """Look up a restaurant's London venue hours. local_date may be now, today, tomorrow, a weekday or ISO date.
+        Use now for 'open right now', local_time (HH:MM) for an explicit local clock, or in_minutes for a relative time."""
+        try:
+            day, clock = resolve_london_time(
+                runtime.context.now, day=local_date, local_time=local_time, in_minutes=in_minutes,
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if in_minutes is not None or (local_date or "").strip().lower() == "now":
+            instant = runtime.context.now + timedelta(minutes=in_minutes or 0)
+            return await lookup(runtime, "opening_hours", rest_ref=restaurant, town_slug=town,
+                                local_date=day, instant=instant, mode=mode)
+        return await lookup(runtime, "opening_hours", rest_ref=restaurant, town_slug=town,
+                            local_date=day, local_time=clock, mode=mode)
+
+    @tool
+    async def order_eligibility(runtime: Rt, mode: Literal["delivery", "collection"],
+                                restaurant: str | None = None, town: str | None = None) -> dict:
+        """Check whether restaurants can take a delivery or collection order. Delivery uses the supplied postcode."""
+        return await lookup(runtime, "eligibility", mode=mode, rest_ref=restaurant, town_slug=town)
+
+    @tool
+    async def order_status(runtime: Rt, order_number: str | None = None, all_orders: bool = False) -> Command:
+        """Read fresh authorized order progress and timing. Use all_orders to reconsider a prior order selection."""
+        result, updates = await actions.status(runtime.context, runtime.state,
+                                               order_number.strip().upper() if order_number else None,
+                                               all_orders=all_orders)
+        runtime.context.offer_finder = result.get("message") == progress.NO_ACCESS
+        return Command(update={**updates, "messages": [
+            ToolMessage(json.dumps(result), tool_call_id=runtime.tool_call_id),
+        ]})
+
+    @tool
+    async def send_welcome_message(runtime: Rt, answer: str = "", town: str | None = None,
+                                   open_menu: bool = False) -> Command:
+        """Welcome the customer, optionally answering a real opening question. Set open_menu for a menu request.
+        Provide town only for an explicitly requested shopping location."""
+        name = display_name(runtime.state.get("wa_name"))
+        greeting = messages.GREETING_NAMED.format(name=name) if name else messages.GREETING
+        body = f"{greeting}\n{messages.WELCOME_UPDATES}"
+        content = next((msg.content for msg in reversed(runtime.state["messages"]) if isinstance(msg, HumanMessage)), "")
+        if isinstance(content, str) and GREETING_ONLY.fullmatch(content.strip()):
+            open_menu, answer, town = False, "", None
+        if in_progress(runtime.state):
+            body = f"{greeting.removesuffix(' Tap Open menu.')}\n{messages.WELCOME_UPDATES}"
+        if open_menu or runtime.context.menu_intent or town:
+            short_body = f"{greeting.removesuffix(' Tap Open menu.')}\n{messages.WELCOME_UPDATES}"
+            updates = await actions.menu(runtime.context, runtime.state, town=town, answer=answer, welcome=short_body,
+                                         picker=runtime.context.menu_intent == "browse_towns")
+        else:
+            updates = await actions.text_reply(runtime.context, runtime.state, "\n\n".join(filter(None, (body, answer))))
+        return Command(update={**updates, "welcomed": True, "messages": [
+            ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id),
+        ]})
+
+    @tool
+    async def send_menu_link(runtime: Rt, town: str | None = None, answer: str = "") -> Command:
+        """Open the shopping location. Optionally give a separate factual answer. Supply town only when explicitly
+        chosen for shopping. The app selects the button and the wording that describes its destination."""
+        updates = await actions.menu(runtime.context, runtime.state, town=town, answer=answer)
+        return Command(update={**updates, "messages": [ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id)]})
+
+    @tool
+    async def send_options(runtime: Rt, text: str, options: list[Literal["Open menu", "Check status"]] | None = None
+                           ) -> Command:
+        """Send a factual answer or clarifying question, with Open menu by default or Check status for order follow-up.
+        While an order is in progress the app attaches Track order or Check status instead; Open menu is never sent.
+        After order_status finds no access the app attaches Find order instead of Open menu."""
+        updates = await actions.text_reply(runtime.context, runtime.state, text,
+                                           check_status="Check status" in (options or []))
+        return Command(update={**updates, "messages": [ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id)]})
+
+    @tool
+    async def confirm_stop(runtime: Rt, scope: Literal["all", "order"] = "order") -> Command:
+        """Ask whether to stop Ordelo messages. 'all' stops marketing and order updates; 'order' only stops updates."""
+        pending = await actions.stop_card(runtime.context, runtime.context.stop_scope or scope)
+        return Command(update={"pending_stop": pending, "messages": [
+            ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id),
+        ]})
+
+    @tool
+    async def capture_marketing_consent(runtime: Rt) -> Command | str:
+        """Ask for Ordelo marketing consent when a stale thread is due for the consent question."""
+        context = runtime.context
+        if not context.stale or not runtime.state.get("ask_for_consent"):
+            return "Consent prompt unavailable for this turn."
+        result = await ConsentIssuer(context.wa_client or actions.wa, actions.threads).issue(context.sender, context.thread_id)
+        if result != "issued":
+            return f"Consent prompt was not sent: {result}."
+        return Command(update={"consent_prompt_until": time.time() + 3600, "messages": [
+            ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id),
+        ]})
+
+    @tool
+    async def terminate_conversation(runtime: Rt, reason: str) -> str:
+        """Close a stale conversation the stale-thread job selected when no consent question is due."""
+        context = runtime.context
+        if not context.stale or runtime.state.get("ask_for_consent"):
+            return "This chat must stay open."
+        closed = await actions.threads.close(context.thread_id)
+        if closed == "closed" and any(isinstance(message, HumanMessage) for message in runtime.state["messages"]):
+            try:
+                await (context.wa_client or actions.wa).send_message(to=context.sender, text=messages.INACTIVITY_CLOSED)
+            except Exception as exc:
+                logger.warning("ordelo_wa: inactivity notice failed error_type={}", type(exc).__name__)
+        return NO_RESPONSE
+
+    return [list_towns, restaurants_in_town, search_menu, opening_hours, order_eligibility, order_status,
+            send_welcome_message, send_menu_link, send_options, confirm_stop,
+            capture_marketing_consent, terminate_conversation]
+
+
+def customer_input(text: str, *, pin=None) -> tuple[str, dict]:
+    """Prepare the graph input. Only one-use credentials and the lookup postcode leave the model transcript."""
+    token = TOKEN.search(text)
+    postcode = POSTCODE_IN_TEXT.search(text)
+    stop_scope = None
+    if text.strip().casefold().strip(".!?") == "stop":
+        stop_scope = "all"
+    elif STOP_REQUEST.search(text) and not re.search(
+        r"\b(?:don['’]t|do not|never)\s+(?:stop|cancel|turn off|disable|unsubscribe)\b", text, re.I,
+    ):
+        stop_scope = "order"
+    fields = {
+        "token_kind": token[1].upper() if token else ("INVALID" if TOKEN_MARKER.search(text) else None),
+        "token": token[2] if token else None,
+        "postcode": f"{postcode[1].upper()} {postcode[2].upper()}" if postcode else None,
+        "pin": pin,
+        "menu_intent": ("postcode" if POSTCODE_IN_TEXT.fullmatch(text.strip()) else
+                        {"open menu": "open_menu", "browse towns": "browse_towns"}.get(text.strip().casefold())),
+        "stop_scope": stop_scope,
+    }
+    recorded = TOKEN_MARKER.sub("[one-use Ordelo token]", text)
+    return recorded or ("[location pin]" if pin is not None else "[non-text WhatsApp message]"), fields
+
+
+def build_graph(actions: ConversationActions):
+    tools = _tools(actions)
+    sends = {"send_welcome_message", "send_menu_link", "send_options", "confirm_stop",
+             "capture_marketing_consent", "terminate_conversation"}
+    bound = actions.model.bind_tools(tools) if actions.model is not None else None
+    event_tool = tool(update_customer)
+
+    async def model(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        context = runtime.context
+        if context.stale and isinstance((state.get("messages") or [None])[-1], ToolMessage):
+            return {}  # one lifecycle attempt per stale run; a refused or failed tool never loops
+        local = context.now.astimezone(ZoneInfo("Europe/London"))
+        extra = f" London turn time is {local.isoformat()} ({local.tzname()})."
+        if context.stop_scope:
+            extra += " This is an opt-out request. Call confirm_stop now."
+        elif context.stale:
+            name = "capture_marketing_consent" if state.get("ask_for_consent") else "terminate_conversation"
+            extra += f" This is a stale-thread request. Call {name}."
+        elif not state.get("welcomed"):
+            extra += " This chat still needs its welcome."
+        if context.event:
+            extra += " This is an order event: call update_customer once, then end this turn."
+        # Checkpoints retain ordered messages, but only a bounded recent window is passed to the model.
+        history = state.get("messages", [])[-40:]
+        while history and isinstance(history[0], ToolMessage):
+            history = history[1:]
+        history = [msg for msg in history if not (isinstance(msg, AIMessage) and isinstance(msg.content, str)
+                   and msg.content.startswith("/DoNotRespond:"))]
+        history = [
+            msg.model_copy(update={"content": POSTCODE_IN_TEXT.sub("[postcode supplied]", msg.content)})
+            if isinstance(msg, HumanMessage) and isinstance(msg.content, str) else msg
+            for msg in history
+        ]
+        try:
+            if bound is None:
+                raise RuntimeError("No conversation model configured")
+            model_for_turn = actions.model.bind_tools([event_tool] if context.event else tools)
+            response = await asyncio.wait_for(model_for_turn.ainvoke(
+                [SystemMessage(content=PROMPT + extra), *history]), MODEL_TIMEOUT)
+        except Exception as exc:
+            logger.warning("ordelo_wa: model failed error_type={}", type(exc).__name__)
+            if context.stop_scope:
+                return {"pending_stop": await actions.stop_card(context, context.stop_scope)}
+            return {}
+        calls = response.tool_calls
+        latest = next((msg.content for msg in reversed(history) if isinstance(msg, HumanMessage)), "")
+        bare_greeting = not state.get("welcomed") and isinstance(latest, str) and GREETING_ONLY.fullmatch(latest.strip())
+        if not context.event:
+            calls = [call for call in calls if call["name"] != "update_customer"]  # event turns only
+        if context.event:
+            calls = [call for call in calls if call["name"] == "update_customer"][:1]
+            if not calls:
+                return {}  # nothing was sent; the runner sends and records the fallback (Q1)
+        elif context.stop_scope:
+            calls = [call for call in calls if call["name"] == "confirm_stop"][:1]
+            if not calls:
+                return {"pending_stop": await actions.stop_card(context, context.stop_scope)}
+        elif context.stale:
+            calls = [call for call in calls if call["name"] == name][:1]
+        elif bare_greeting:
+            calls = [call for call in calls if call["name"] == "send_welcome_message"][:1]
+            if not calls:
+                calls = [{"name": "send_welcome_message", "args": {}, "id": f"welcome-{secrets.token_hex(6)}",
+                          "type": "tool_call"}]
+        elif any(call["name"] not in sends for call in calls):
+            calls = [call for call in calls if call["name"] not in sends]
+            if any(call["name"] == "order_status" for call in calls):
+                calls = [next(call for call in calls if call["name"] == "order_status")]
+        else:
+            welcomed = bool(state.get("welcomed"))
+            calls = [call for call in calls if (call["name"] == "send_welcome_message") != welcomed][:1]
+            if not welcomed and not calls and not context.callback:
+                # A new chat's first reply is always the welcome; the model's text becomes its answer.
+                dropped = response.tool_calls[0]["args"].get("text", "") if response.tool_calls else ""
+                answer = response.content if isinstance(response.content, str) and response.content.strip() else dropped
+                request_menu = next((call for call in response.tool_calls if call["name"] == "send_menu_link"), None)
+                args = {"answer": str(answer or "")[:900]}
+                if request_menu:
+                    args = {**request_menu["args"], "open_menu": True}
+                calls = [{"name": "send_welcome_message", "args": args,
+                          "id": f"welcome-{secrets.token_hex(6)}", "type": "tool_call"}]
+        if calls != response.tool_calls:
+            # Rebuild the assistant message so provider-native tool metadata cannot retain removed calls.
+            response = AIMessage(content=response.content, tool_calls=calls)
+        if not calls and not context.event and not context.stale and state.get("welcomed") and isinstance(response.content, str):
+            if response.content.strip():
+                updates = await actions.text_reply(context, state, response.content)
+                return {**updates, "messages": [response]}
+        return {"messages": [response]}
+
+    async def redeem(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        """A token turn ends here (owner Q8): the app sends one fixed outcome, never the model, and records it in the
+        past tense. One-use codes are sent as plain text and never enter graph state (ADR 0029 decision 6)."""
+        context = runtime.context
+        updates: AgentState = {"welcomed": True}  # a customer arriving from checkout needs no greeting
+        text = record = messages.TOKEN_INVALID
+        plain = True
+        digest = hashlib.sha256(context.token.encode()).hexdigest() if context.token else None
+        if digest and context.token_kind == "INV":
+            snapshot = await actions.progress.rpc(
+                "ordelo_wa_redeem_invitation", p_invite_hash=digest, p_sender=context.sender,
+                p_chat_thread_id=context.thread_id,
+            )
+            if snapshot:
+                order = snapshot["order_number"]
+                milestone = {key: val for key, val in snapshot.items() if key not in {"order_number", "receipt"}}
+                orders = dict(state.get("linked_orders") or {})
+                if order not in orders:
+                    orders[order] = order_record(order, milestone)
+                updates.update(linked_orders=orders, retain_thread=retain_orders(orders))
+                if receipt := snapshot.get("receipt"):
+                    text = progress.render_receipt(receipt)
+                    record = f"Payment receipt sent: {text}"
+                    # Track order when the receipt carries the checkout town; else the order finder.
+                    page = await actions.progress.order_page_url(
+                        {"order_number": order, "town": receipt.get("town"), "milestone": {"state": receipt.get("state")}})
+                    title = progress.TRACK_BUTTON if page else "Find order"
+                    try:
+                        url = page or await actions.storefront.order_finder()
+                    except Exception:
+                        sent = await (context.wa_client or actions.wa).send_message(to=context.sender, text=text)
+                    else:
+                        sent = await send_url_card(context.wa_client or actions.wa, to=context.sender,
+                                                   url=url, body=text, title=title)
+                    if page:
+                        updates["order_pages"] = {**(state.get("order_pages") or {}), order: page}
+                    updates.update(order_number=order, reply_to_msg_id=getattr(sent, "id", None))
+                    plain = False
+                else:
+                    text = record = f"Order updates are now on in this chat. {progress.render(snapshot)}"
+                    plain = False
+        elif digest and context.token_kind == "ME":
+            code = f"{secrets.randbelow(10**6):06d}"
+            claimed = await actions.progress.rpc(
+                "ordelo_wa_profile_check_claim", p_token_hash=digest, p_sender=context.sender,
+                p_code_hash=hashlib.sha256(code.encode()).hexdigest(),
+            )
+            # Today the RPC returns a boolean; a {"result": ...} shape is accepted so "limited" can be surfaced.
+            result = claimed.get("result") if isinstance(claimed, dict) else ("claimed" if claimed else None)
+            if result == "claimed":
+                text = progress.CODE.format(code=code)
+                record = "a code to type on the checkout page for saved details (the code is not recorded)."
+            elif result == "limited":
+                text = record = messages.TOKEN_LIMITED
+        if plain:
+            await (context.wa_client or actions.wa).send_message(to=context.sender, text=text)
+        elif not (context.token_kind == "INV" and snapshot and snapshot.get("receipt")):
+            updates.update(await actions.text_reply(context, {**state, **updates}, text))
+        recorded: list[AnyMessage] = [SystemMessage(content=f"Already sent to the customer: {record}")]
+        if any(getattr(msg, "id", None) == WELCOME_SEED for msg in state.get("messages") or []):
+            recorded.insert(0, RemoveMessage(id=WELCOME_SEED))  # the chat is welcomed; no greeting follows
+        updates["messages"] = recorded
+        return updates
+
+    async def choice(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        context = runtime.context
+        data = context.callback
+        if data.action == "/OrdeloStop":
+            pending = state.get("pending_stop") or {}
+            token = getattr(data, "token", "")
+            digest = token_hash(token).hex()
+            if (not context.callback_context or context.callback_context != pending.get("context")
+                    or pending.get("expires", 0) <= time.time()
+                    or digest not in {pending.get("yes"), pending.get("no")}):
+                return {}
+            if digest == pending.get("no"):
+                updates = await actions.text_reply(context, state, "Your updates will continue.")
+                return {**updates, "pending_stop": {}, "messages": [SystemMessage(content="Customer kept updates on.")]}
+            scope = pending["scope"]
+            try:
+                rpc = "ordelo_wa_dual_stop" if scope == "all" else "ordelo_wa_stop"
+                result = await actions.progress.rpc(rpc, p_sender=context.sender)
+                if scope == "all" and (result or {}).get("result") != "stopped":
+                    raise RuntimeError("Opt-out was not applied")
+            except Exception:
+                # The retry button must keep the scope: an exact "STOP" is the only text mapped to "all".
+                label = "STOP" if scope == "all" else "Stop updates"
+                await (context.wa_client or actions.wa).send_message(
+                    to=context.sender, text=progress.STOP_FAILED,
+                    buttons=[Button(title=label, callback_data=button_payload("/OrdeloOption", label=label))],
+                )
+                return {}
+            # STOP clears retain_thread, so the ack is not an in-progress reply (owner: the menu may come back).
+            updates = await actions.text_reply(context, {**state, "retain_thread": False},
+                                               progress.STOP_ALL if scope == "all" else progress.STOP)
+            return {**updates, "pending_stop": {}, "linked_orders": {}, "retain_thread": False, "private_details": {},
+                    "selected_order": None, "order_number": None, "reply_to_msg_id": None,
+                    "messages": [SystemMessage(content="Customer confirmed the opt-out and subscriptions were stopped.")]}
+        if not context.callback_context:
+            return {}
+        result = await actions.threads.consent(context.sender, token_hash(data.token), context.callback_context)
+        result = result if isinstance(result, dict) else {}
+        text = {"yes": YES_ACK, "no": NO_ACK}.get(result.get("result"), EXPIRED)
+        updates = await actions.text_reply(context, state, text)
+        if result.get("result") in {"yes", "no"}:
+            updates.update(ask_for_consent=False, consent_prompt_until=0,
+                           messages=[SystemMessage(content="Marketing choice processed.")])
+        return updates
+
+    async def validate_menu(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        context = runtime.context
+        now = context.now.timestamp()
+        request = state.get("location_request") or {}
+        if callback := context.menu_callback:
+            key = "menu_open_card" if callback.action == "open_menu" else "menu_location_card"
+            if not matches_card(callback, state.get(key), context.callback_context, now):
+                return {}
+            context.menu_intent = callback.action
+            if callback.action == "open_menu":
+                return {key: None}
+            return {key: None, "location_request": {**request, "used": True} if request else {}}
+        if context.pin is not None:
+            if request:
+                if request.get("used") or request["expires"] <= now:
+                    return {}
+                if context.callback_context and context.callback_context != request["context"]:
+                    return {}
+            elif context.callback_context:
+                return {}  # an unrecognized reply cannot revive a request from a prior thread
+            context.menu_intent = "pin"
+            return {"location_request": {**request, "used": True} if request else {},
+                    "menu_location_card": None}
+        return {}
+
+    async def send_menu(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        context = runtime.context
+        if in_progress(state):
+            return await actions.menu(context, state)  # the refusal: no location request, geocoding or menu card
+        if context.menu_intent == "share_location":
+            try:
+                sent = await (context.wa_client or actions.wa).request_location(to=context.sender, text=messages.REQUEST_LOCATION)
+                if sent.id:
+                    return {"location_request": {"context": sent.id, "expires": context.now.timestamp() + MENU_TTL}}
+            except Exception as exc:
+                logger.warning("ordelo_wa: location request unavailable error_type={}", type(exc).__name__)
+            return await actions.menu(context, state, picker=True)
+        if context.menu_intent == "pin":
+            try:
+                context.postcode = await actions.links.locate(
+                    getattr(context.pin, "latitude", None), getattr(context.pin, "longitude", None),
+                )
+            except Exception as exc:
+                logger.warning("ordelo_wa: postcode lookup unavailable error_type={}", type(exc).__name__)
+            if not state.get("welcomed"):
+                return {}  # the model still owns the first welcome
+        return await actions.menu(context, state, picker=context.menu_intent == "browse_towns")
+
+    async def status_button(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        context = runtime.context
+        result, updates = await actions.status(context, state, context.check_order, all_orders=True)
+        orders = result.get("orders") or []
+        if len(orders) == 1:
+            text = orders[0]["progress"]
+            # A requested status reply: plain text quoting the receipt, else Track order when the page is known.
+            if in_progress(state) and state.get("reply_to_msg_id"):
+                await (context.wa_client or actions.wa).send_message(to=context.sender, text=text)
+                return updates
+            if url := (state.get("order_pages") or {}).get(orders[0]["order_number"]):
+                await actions.track_card(context, url, text)
+                return updates
+            if not in_progress(state):
+                await (context.wa_client or actions.wa).send_message(to=context.sender, text=text)
+                return updates
+        elif orders:
+            choices = []
+            for order in orders:
+                labels = [order.get("mode"), (order.get("timing") or {}).get("placed_at")]
+                details = ", ".join(filter(None, labels))
+                choices.append(f"{order['order_number']} ({details})" if details else order["order_number"])
+            text = "Which order do you mean? " + ", ".join(choices)
+        else:
+            await actions.find_order(context, progress.NO_ACCESS)  # no access: the Find order card, never Open menu
+            return updates
+        return {**updates, **await actions.text_reply(context, state, text)}
+
+    async def release(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        await actions.private_send(runtime.context, state)
+        return {}
+
+    def start(_state: AgentState, runtime: Runtime[RunContext]) -> str:
+        context = runtime.context
+        if context.event:
+            return "model"
+        if context.private_kind:
+            return "send_private_details"
+        if context.callback and context.callback.action in {"/OrdeloStop", "/OrdeloSelectConsent"}:
+            return "callback"
+        if context.check_status:
+            return "status_button"
+        if context.menu_callback or (context.pin is not None and not context.stop_scope and not context.token_kind):
+            return "validate_menu"
+        if context.menu_intent and _state.get("welcomed") and not context.stop_scope and not context.token_kind:
+            return "send_menu"
+        return "redeem" if context.token_kind else "model"
+
+    def next_after_redeem(_state: AgentState, runtime: Runtime[RunContext]) -> str:
+        # A token turn ends in redeem; only an opt-out sent with the token still reaches confirm_stop.
+        return "model" if runtime.context.stop_scope else END
+
+    def next_after_model(state: AgentState) -> str:
+        last = state.get("messages", [None])[-1]
+        return "tools" if isinstance(last, AIMessage) and last.tool_calls else END
+
+    def next_after_tools(state: AgentState, runtime: Runtime[RunContext]) -> str:
+        if runtime.context.event:
+            return END  # one event tool attempt, including provider failures
+        last = state["messages"][-1]
+        return END if isinstance(last, ToolMessage) and last.content == NO_RESPONSE else "model"
+
+    def next_after_menu_validation(_state: AgentState, runtime: Runtime[RunContext]) -> str:
+        return "send_menu" if runtime.context.menu_intent else END
+
+    def next_after_menu(state: AgentState, runtime: Runtime[RunContext]) -> str:
+        return "model" if runtime.context.menu_intent == "pin" and not state.get("welcomed") else END
+
+    graph = StateGraph(AgentState, context_schema=RunContext)
+    graph.add_node("record", lambda _state: {})
+    graph.add_node("model", model)
+    graph.add_node("tools", ToolNode([*tools, event_tool], handle_tool_errors="That didn't work. Apologise briefly and offer Check status."))
+    graph.add_node("redeem", redeem)
+    graph.add_node("callback", choice)
+    graph.add_node("validate_menu", validate_menu)
+    graph.add_node("send_menu", send_menu)
+    graph.add_node("status_button", status_button)
+    graph.add_node("send_private_details", release)
+    graph.add_conditional_edges(START, start, [
+        "model", "redeem", "callback", "send_private_details", "status_button", "validate_menu", "send_menu",
+    ])
+    graph.add_conditional_edges(
+        "validate_menu", next_after_menu_validation, ["send_menu", END],
+    )
+    graph.add_conditional_edges("model", next_after_model, ["tools", END])
+    graph.add_conditional_edges("tools", next_after_tools, ["model", END])
+    graph.add_conditional_edges("redeem", next_after_redeem, ["model", END])
+    graph.add_edge("record", END)
+    graph.add_edge("callback", END)
+    graph.add_conditional_edges("send_menu", next_after_menu, ["model", END])
+    graph.add_edge("status_button", END)
+    graph.add_edge("send_private_details", END)
+    return graph

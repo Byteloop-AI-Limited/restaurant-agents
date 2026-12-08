@@ -1,6 +1,7 @@
 # ADR-0026: Ordelo WhatsApp Peer Application
 
 - Status: Accepted
+- Amended by: [ADR-0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md) (the peer may reuse shared `rest_agent` primitives)
 - Date: 2026-12-06
 - Decision owners: Restaurant platform owner and maintainers
 

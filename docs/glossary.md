@@ -42,6 +42,12 @@ integration with external payment and fulfilment systems.
 
 ## C
 
+### Chat Thread
+
+One Ordelo WhatsApp conversation with one customer number in the Peer
+Application, from its first customer message or order update until closure. It is the `ORDELO_WA`
+Thread that the peer's conversation graph runs on, distinct from a web thread.
+
 ### ContextSchema
 
 The per-run LangGraph context carrying the exact application runtime resources,
@@ -146,6 +152,15 @@ A function type, `RestaurantRuntime -> GraphAdapter`. It is not a factory class
 or registry. Each app normally supplies a partially applied
 `RestaurantGraphAdapter` constructor with its prompts already bound.
 
+## L
+
+### Linked Order
+
+An order whose WhatsApp updates were set up from a particular Chat Thread, by an
+ordering link that thread sent or an invitation redeemed in it. Only that Chat
+Thread receives the order's events (as Order Events), and only while it is
+active; a matching phone number alone does not link an order.
+
 ## N
 
 ### Named Agent
@@ -154,6 +169,15 @@ One node in the standard LangGraph: `triage_agent`, `delivery_agent`, or
 `takeaway_agent`. A Named Agent is not a deployment or an independent service.
 
 ## O
+
+### Order Event
+
+One versioned row of OrdeloAgent's `ordelo_wa_order_event` queue for a Linked
+Order: a milestone snapshot plus the order's customer events not yet carried by
+an earlier row. Versions rise per order. The claim resolves the current Chat Thread for the
+subscription's destination, opening a thread when needed. The Peer Application records the
+event there and sends an update when one is due. A newer pending row carries forward a superseded
+row's events. Versions already recorded or older leave the thread state unchanged.
 
 ### OrderItem
 

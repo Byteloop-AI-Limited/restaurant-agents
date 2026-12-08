@@ -3,7 +3,12 @@ name = "ordelo-wa-agent"
 version = "0.1.0"
 description = "Ordelo WhatsApp peer application (ORDELO_WA): customer entry for the Ordelo storefront"
 requires-python = ">=3.13,<3.14"
-dependencies = ["restaurant-agent-runtime"]
+dependencies = [
+    "restaurant-agent-runtime",
+    "langgraph==1.0.5",
+    "langgraph-checkpoint-postgres==3.0.2",
+    "psycopg-pool",
+]
 
 [build-system]
 requires = ["hatchling"]
