@@ -6,6 +6,10 @@
     . message_ref
     . log_message_status
     . create_ordelo_wa_app
+    . EntryStatusRequest
+  Routes
+    . POST /entry-status: the shopping-link in-progress check OrdeloAgent calls (ADR 0030); fails with 503, never
+      returns or logs the customer's phone or the token hash
 """
 
 import asyncio
@@ -19,6 +23,7 @@ from uuid import UUID
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Response
 from loguru import logger
+from pydantic import BaseModel, Field
 from pywa.handlers import CallbackButtonHandler, CallbackSelectionHandler, MessageHandler, MessageStatusHandler
 
 from restaurant_agent_runtime.watomation.routers.thread_hooks import (
@@ -32,11 +37,18 @@ from ordelo_wa_agent.discovery import DiscoveryClient
 from ordelo_wa_agent.graph import ConversationActions
 from ordelo_wa_agent.inbound import InboundHandler
 from ordelo_wa_agent.links import OrderingLinks
-from ordelo_wa_agent.profile_return import ProfileReturn
 from ordelo_wa_agent.progress import PHONE, Progress
 from ordelo_wa_agent.runner import THREAD_ID, GraphRunner
 from ordelo_wa_agent.settings import APP_KEY, WABA_NAMESPACE, OrdeloWaSettings, load_settings
 from ordelo_wa_agent.storefront import Storefront
+
+
+ENTRY_STATUS_BUDGET = 1.5  # under OrdeloAgent's 2 s client timeout, so OA sees our 503 rather than its own timeout
+CHAT_NUMBER_BUDGET = 0.5  # a cold Graph API lookup must not use up the entry-status budget
+
+
+class EntryStatusRequest(BaseModel):
+    token_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 @dataclass
@@ -134,7 +146,7 @@ def create_ordelo_wa_app(
     base = getattr(storefront, "base", None)
     actions = ConversationActions(
         wa, OrderingLinks(settings, storefront), storefront, discovery_factory(base) if callable(base) else None,
-        progress, ProfileReturn(progress.rpc, base if callable(base) else None), model_factory(settings), clock=clock,
+        progress, model_factory(settings), clock=clock,
     )
     runner = runner_factory(settings, actions)
     inbound = InboundHandler(settings, wa, runner)
@@ -149,19 +161,54 @@ def create_ordelo_wa_app(
     async def identity():
         return {"app": APP_KEY, "waba_namespace": WABA_NAMESPACE}
 
-    @app.get("/web-chat")
-    async def web_chat():
+    async def public_number() -> str:
+        """The peer's own public WhatsApp number, cached on app.state after the first lookup."""
         number = getattr(app.state, "public_wa_number", None)
         if number is None:
-            try:
-                record = await wa.get_business_phone_number()
-                number = re.sub(r"[^0-9]", "", record.display_phone_number or "")
-                if not PHONE.fullmatch(number):
-                    raise ValueError("Invalid phone")
-                app.state.public_wa_number = number
-            except Exception:
-                raise HTTPException(503, "WhatsApp unavailable") from None
-        return {"number": number}
+            record = await wa.get_business_phone_number()
+            number = re.sub(r"[^0-9]", "", record.display_phone_number or "")
+            if not PHONE.fullmatch(number):
+                raise ValueError("Invalid phone")
+            app.state.public_wa_number = number
+        return number
+
+    @app.get("/web-chat")
+    async def web_chat():
+        try:
+            return {"number": await public_number()}
+        except Exception:
+            raise HTTPException(503, "WhatsApp unavailable") from None
+
+    lookup: dict[str, asyncio.Future] = {}
+
+    async def chat_number() -> str | None:
+        """The public number within CHAT_NUMBER_BUDGET, else None. A slow lookup runs on (shielded) and warms the cache."""
+        task = lookup.get("task")
+        if task is None or task.done():
+            task = lookup["task"] = asyncio.ensure_future(public_number())
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())  # an unawaited failure stays quiet
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), CHAT_NUMBER_BUDGET)
+        except Exception:
+            return None
+
+    async def entry_status(token_hash: str) -> dict:
+        destination = await runner.threads.entry_destination(token_hash)
+        busy, order_number = await runner.in_progress_for(destination) if destination else (False, None)
+        if not busy:
+            return {"result": "clear"}
+        return {"result": "in_progress", "order_number": order_number, "chat_number": await chat_number()}
+
+    @app.post("/entry-status", include_in_schema=False)
+    async def entry_status_route(body: EntryStatusRequest):
+        """No auth header: it reveals one bit to someone who already holds the link's token (ADR 0030)."""
+        try:
+            result = await asyncio.wait_for(entry_status(body.token_hash), ENTRY_STATUS_BUDGET)
+        except Exception as exc:
+            logger.warning("ordelo_wa: entry_status result=error error_type={}", type(exc).__name__)
+            raise HTTPException(503, "Entry status unavailable") from None
+        logger.info("ordelo_wa: entry_status result={}", result["result"])
+        return result
 
     @app.post("/details-wake", include_in_schema=False, status_code=204)
     async def details_wake(ticket: UUID = Header(alias="X-Ordelo-Details")):

@@ -201,7 +201,7 @@ def test_two_peer_apps_keep_their_own_clients_and_inboxes():
     with TestClient(a_app) as client:
         assert client.get("/identity").json() == {"app": "ORDELO_WA", "waba_namespace": "ordelo_wa"}
         assert client.get("/healthz").json() == {"status": "ok"}
-        # No internal routes: the backend never calls the peer in S1.
+        # The backend reaches the peer only through its named routes (e.g. /entry-status); no /internal ones.
         assert client.post("/internal/challenge-delivery", content=b"{}").status_code == 404
 
 

@@ -60,7 +60,7 @@ service-role RPC (`ordelo_wa_order_event_claim` / `_finish`, `ordelo_wa_rich_cla
 `ordelo_wa_handover_claim`); only the claim supplies the destination and the exact linked chat thread.
 `/progress-wake` and `/conversation-idle-wake` no longer exist.
 The request carries no customer data. The peer sends only progress and pickup estimates using the same
-WhatsApp client as the shopping reply. The order-event, details and saved-address paths need no additional secret.
+WhatsApp client as the shopping reply. The order-event, details, saved-details and entry-status paths need no additional secret.
 
 Progress is live for every web order once deployed (no switch). Saved details (S1a): a message carrying
 `ORDELO-ME-<token>` from a checkout page is claimed with `ordelo_wa_profile_check_claim`, and the peer replies in that
@@ -70,27 +70,28 @@ A provider acceptance is not evidence of delivery. The peer does not retry an am
 
 ## Planned coordinated release
 
-### Storefront discovery and pre-checkout saved addresses
+### Storefront discovery
 
 The Ordelo peer reads the public catalogue, menus, dated hours and eligibility
 views from the same HTTPS storefront as the menu card
 (`RESTAURANT_MENU_APP_URL`). Discovery uses no shared credential. The peer
 limits reads; a failed lookup returns `{"error": "unavailable"}` to the model, which answers from that result.
 
-The pre-checkout guest flow (S1a) needs no peer setting or key and is live once
-deployed. The peer calls `ordelo_wa_return_issue` and
-`ordelo_wa_return_challenge_claim` with its service-role REST client
-(`profile_return.py`), passing only plain sha256 hex digests of the continuation
-token and the 6-digit code it generates. Apply OrdeloAgent
-`ordering/ordelo_wa_profile_return.sql` first; it owns the limits. The guest
-must enter the WhatsApp code and matching full postcode in the browser before
-seeing the address.
+### Shopping-link in-progress check (ADR-0030)
+
+OrdeloAgent calls `POST /entry-status` with `{"token_hash": "<64 hex>"}` when a shopping link opens and at
+checkout start. The peer resolves the chat with `ordelo_wa_entry_destination` (OrdeloAgent
+`ordering/ordelo_wa_entry.sql`, owner pool), reads that chat's current thread and answers
+`{"result": "clear"}` or `{"result": "in_progress", "order_number", "chat_number"}`. It needs no auth header and no
+setting. The internal budget is 1.5 s. Any error returns 503, and OrdeloAgent then lets the customer through. The
+customer's phone number is never returned or logged. Log marker: `ordelo_wa: entry_status result=<in_progress|clear|error>`.
+Apply `ordering/ordelo_wa_entry.sql` before deploying this route.
 
 This guide describes the ADR-0029 graph peer. For the next deployment, use the [cross-project implementation and release plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md) to align the peer image, SQL contracts, backend, storefront and payment configuration. Record the actual revisions and approved disable/restore controls in the [release manifest](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#revision-manifest-and-preflight).
 
 The peer maintainer records the selected model, scoped credential reference and measured runtime limits. The storefront owner records the public storefront origin and read contract. The release lead sets and verifies greeting, follow-up and fallback thresholds and zero scope violations. Use the [proposed starting values in master §1](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md#1-extend-the-existing-peer-entrypoint). Without model settings customer turns fail as in SFCS (no fixed reply); the STOP Yes/No card and order-event and details wakes still run.
 
-The coordinated release enables the guest saved-details RPCs `ordelo_wa_return_issue` and `ordelo_wa_return_challenge_claim`. Membership work is limited to the provider-neutral schema, verified-principal and authorization contracts, and offline checks. The candidate has no member issuer, email/SMTP dependency, member traffic, buyer cookies or history collection. Keep `member.challenge.claim` off the dispatcher and deny it even with a valid signature. [G7 boundary](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#membership-preparation-and-g7)
+Membership work is limited to the provider-neutral schema, verified-principal and authorization contracts, and offline checks. The candidate has no member issuer, email/SMTP dependency, member traffic, buyer cookies or history collection. Keep `member.challenge.claim` off the dispatcher and deny it even with a valid signature. [G7 boundary](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#membership-preparation-and-g7)
 
 ## Conversation graph (7 December 2026, ADR-0029)
 
@@ -101,7 +102,7 @@ recorded in the thread. A new thread is seeded with `Call tool send_welcome_mess
 card ("Hi, <name>! Welcome to Ordelo.", the answer to the first message, Open menu). There is no deterministic welcome
 fallback. Replies go through action tools (menu link, up to 3 buttons, list, Yes/No); facts come from lookup tools
 (towns, restaurants, menu search, hours, eligibility, order status). STOP always gets a Yes/No card, also during a
-model outage; only Yes runs the opt-out. ORDELO-INV/ME/RETURN tokens go straight to their tool out of band.
+model outage; only Yes runs the opt-out. ORDELO-INV/ME tokens go straight to their tool out of band.
 
 Order events update the linked order's checkpoint without a model call. The claim resolves the subscription
 destination to the current ORDELO_WA thread and starts one if needed. Order-started threads begin with order

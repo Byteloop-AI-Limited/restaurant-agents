@@ -182,24 +182,6 @@ async def test_postcode_stays_out_of_tool_schema_and_model_input():
     assert any("SP1 1AA" in msg.content for msg in (await state(app))["messages"])
 
 
-async def test_return_token_is_only_handed_to_its_tool():
-    model = FakeModel()  # a token turn ends in redeem: the model is never called
-    app, wa = build(model=model)
-    service = runner(app).services
-    service.profile_return = SimpleNamespace(claim=AsyncMock(return_value="009031"))
-    token = "J" * 43
-    await deliver(app, wa, f"Review my Ordelo saved delivery details ORDELO-RETURN-{token}")
-    service.profile_return.claim.assert_awaited_once_with(PHONE, token)
-    snapshot = await state(app)
-    assert "saved_details" not in snapshot  # one-use codes never enter graph state (ADR-0029 decision 6)
-    assert token not in str(snapshot["messages"]) + str(model.inputs)
-    assert model.inputs == []
-    sent, = wa.sent  # exactly one plain message: no Open menu, no finder
-    assert sent == {"to": PHONE, "text": "Your Ordelo saved delivery details code is 009031. Enter it on the Ordelo page."}
-    assert "009031" not in str(snapshot)
-    assert snapshot["welcomed"]
-
-
 @pytest.mark.parametrize("thread_started, milestone", [(False, "preparing"), (True, "preparing"), (True, "delivered")])
 async def test_details_wake_persists_to_resolved_chat_without_model(thread_started, milestone):
     db = ClaimDb()

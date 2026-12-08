@@ -74,8 +74,8 @@ STOP_REQUEST = re.compile(
     r"\b(?:unsubscribe|(?:stop|cancel|turn off|disable)\s+(?:my\s+|the\s+|order\s+)?updates|"
     r"(?:stop|don't|do not|no more)\b.{0,45}\b(?:messag\w*|notifications?|marketing|updates))\b", re.I,
 )
-TOKEN = re.compile(r"\bORDELO-(INV|ME|RETURN)-([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])", re.I)
-TOKEN_MARKER = re.compile(r"\bORDELO-(?:INV|ME|RETURN)-\S*", re.I)
+TOKEN = re.compile(r"\bORDELO-(INV|ME)-([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])", re.I)
+TOKEN_MARKER = re.compile(r"\bORDELO-(?:INV|ME)-\S*", re.I)
 GREETING_ONLY = re.compile(r"^(?:(?:hi+|hey+|hello|hiya|good (?:morning|afternoon|evening))"
                            r"(?:[ ,]+ordelo)?[.!? ]*|👋)$", re.I)
 POSTCODE_IN_TEXT = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b", re.I)
@@ -238,13 +238,12 @@ def button_payload(action: str, **data: str) -> str:
 
 
 class ConversationActions:
-    def __init__(self, wa, links, storefront, discovery, progress_service, profile_return, model, *, clock):
+    def __init__(self, wa, links, storefront, discovery, progress_service, model, *, clock):
         self.wa = wa
         self.links = links
         self.storefront = storefront
         self.discovery = discovery
         self.progress = progress_service
-        self.profile_return = profile_return
         self.model = model
         self.clock = clock
         self.threads = None
@@ -718,11 +717,6 @@ def build_graph(actions: ConversationActions):
                 record = "a code to type on the checkout page for saved details (the code is not recorded)."
             elif result == "limited":
                 text = record = messages.TOKEN_LIMITED
-        elif digest and context.token_kind == "RETURN" and actions.profile_return is not None:
-            code = await actions.profile_return.claim(context.sender, context.token)
-            if code:
-                text = f"Your Ordelo saved delivery details code is {code}. Enter it on the Ordelo page."
-                record = "a saved delivery details code to enter on the Ordelo page (the code is not recorded)."
         if plain:
             await (context.wa_client or actions.wa).send_message(to=context.sender, text=text)
         elif not (context.token_kind == "INV" and snapshot and snapshot.get("receipt")):

@@ -2,7 +2,6 @@
 
 import hashlib
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import SystemMessage
@@ -12,7 +11,7 @@ from ordelo_wa_agent.graph import WELCOME_SEED
 from ordelo_wa_agent.progress import CODE, NO_ACCESS
 from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
 
-from test_app import BASE, PHONE, FakeModel, build, call, deliver, runner
+from test_app import BASE, PHONE, FakeModel, build, call, deliver
 from test_conversation import ORDER, ClaimDb, state
 
 TOKEN = "K" * 43
@@ -75,14 +74,6 @@ async def test_malformed_token_is_invalid_without_an_rpc_or_model():
     await deliver(app, wa, "Use my Ordelo saved details ORDELO-ME-short")
     assert model.inputs == [] and wa.sent == [{"to": PHONE, "text": messages.TOKEN_INVALID}]
     assert not db.requests
-
-
-async def test_return_token_refused_is_invalid():
-    model = FakeModel()
-    app, wa = build(model=model)
-    runner(app).services.profile_return = SimpleNamespace(claim=AsyncMock(return_value=None))
-    await deliver(app, wa, f"Review my Ordelo saved delivery details ORDELO-RETURN-{TOKEN}")
-    assert model.inputs == [] and wa.sent == [{"to": PHONE, "text": messages.TOKEN_INVALID}]
 
 
 async def test_invitation_links_order_and_replies_once_without_open_menu():

@@ -15,7 +15,9 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from restaurant_agent_runtime.rest_agent.agent_runner import _repair_malformed_tool_call_tail
 
-from ordelo_wa_agent.graph import WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, display_name
+from ordelo_wa_agent.graph import (
+    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, display_name, in_progress, open_order,
+)
 from ordelo_wa_agent.menu_navigation import MENU_TITLES, MenuCallback
 from ordelo_wa_agent.send import ThreadedSender
 from ordelo_wa_agent.operator_commands import DEBUG, RESET, RESET_DONE, RESET_REFUSED, debug_text
@@ -42,6 +44,10 @@ class ThreadDatabase:
     async def current(self, sender: str) -> str | None:
         result = await self.call("SELECT public.ordelo_wa_thread_current(%s)", (sender,))
         return result.get("thread_id") if result.get("result") == "active" else None
+
+    async def entry_destination(self, token_hash: str) -> str | None:
+        """The phone number of a shopping link's entry (expired or not), or None; see ordering/ordelo_wa_entry.sql."""
+        return await self.call("SELECT public.ordelo_wa_entry_destination(%s)", (token_hash,))
 
     async def stale(self, thread_id: str, sender: str) -> str | None:
         return await self.call(
@@ -103,6 +109,15 @@ class GraphRunner:
     async def snapshot(self, thread_id: str) -> AgentState:
         graph, config = await self.session(thread_id)
         return (await graph.aget_state(config)).values
+
+    async def in_progress_for(self, sender: str) -> tuple[bool, str | None]:
+        """(order in progress, its order number) for the sender's current chat; read-only, so no sender lock."""
+        thread_id = await self.threads.current(sender)
+        state = await self.snapshot(thread_id) if thread_id else None
+        if not state or not in_progress(state):
+            return False, None
+        order = open_order(state)
+        return True, order["order_number"] if order else None
 
     async def customer_turn(self, sender, message_id, wa_name, *, text="", pin=None,
                             callback=None, callback_context=None, menu_callback: MenuCallback | None = None,

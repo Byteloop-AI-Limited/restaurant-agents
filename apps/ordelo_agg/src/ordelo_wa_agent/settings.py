@@ -13,8 +13,7 @@ Keys (lowercase, in the agent secret):
                     used by the conversation graph (ADR-0029). If they cannot be read, customer turns fail as in SFCS
                     (no fixed reply); STOP still gets its Yes/No card and order events still run.
 
-Shopping links and public discovery use the storefront base from ordelo_config. Saved-address return (S1a) uses the
-same service-key REST client (profile_return.py); it needs no extra key.
+Shopping links and public discovery use the storefront base from ordelo_config.
 """
 
 from dataclasses import dataclass, field
