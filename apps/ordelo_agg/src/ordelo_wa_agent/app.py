@@ -4,6 +4,7 @@ import asyncio
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Callable
 from uuid import UUID
 
@@ -40,19 +41,6 @@ class OrdeloWaRuntime:
 
 def _default_wa_factory(settings: OrdeloWaSettings, app: FastAPI) -> Any:
     return settings.waba.create_async_client(server=app)
-
-
-def _profile_return(settings, wa_client, base):
-    if not settings.profile_command_origin or not callable(base):
-        return None
-    try:
-        return ProfileReturn(
-            wa_client, inbox=settings.inbox, backend=settings.profile_command_origin, storefront=base,
-            key_id=settings.profile_command_key_id, key=settings.profile_command_key,
-            replay_key=settings.profile_command_replay_key,
-        )
-    except ValueError:
-        return None
 
 
 def _register_handlers(wa_client, inbound):
@@ -106,6 +94,7 @@ def create_ordelo_wa_app(
     runner_factory=_default_runner,
     model_factory=_default_model,
     discovery_factory=DiscoveryClient,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> FastAPI:
     settings = settings_loader()
 
@@ -122,7 +111,7 @@ def create_ordelo_wa_app(
     base = getattr(storefront, "base", None)
     actions = ConversationActions(
         wa, OrderingLinks(settings, storefront), storefront, discovery_factory(base) if callable(base) else None,
-        progress, _profile_return(settings, wa, base), model_factory(settings),
+        progress, ProfileReturn(progress.rpc, base if callable(base) else None), model_factory(settings), clock=clock,
     )
     runner = runner_factory(settings, actions)
     inbound = InboundHandler(settings, wa, runner)

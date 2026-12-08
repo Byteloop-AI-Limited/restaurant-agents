@@ -12,10 +12,11 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
+from ordelo_wa_agent import messages
 from ordelo_wa_agent.graph import RunContext, display_name
 from ordelo_wa_agent.progress import STOP_ALL
 
-from test_app import BASE, PHONE, FakeConfigDb, FakeModel, build, call, deliver, runner
+from test_app import PHONE, FakeConfigDb, FakeModel, build, call, deliver, runner
 
 ORDER = "BNAT-ABCD-12"
 OTHER = "447700900999"
@@ -40,7 +41,8 @@ class ClaimDb(FakeConfigDb):
             self.finished.append(args)
             result = None
         elif name == "ordelo_wa_status":
-            result = self.status
+            ref = args["p_order_number"]
+            result = [row for row in self.status if not ref or row["order_number"] == ref]
         elif name in {"ordelo_wa_rich_claim", "ordelo_wa_handover_claim", "ordelo_wa_private_link_claim"}:
             result = self.details.get((name, ticket))
         else:
@@ -53,11 +55,11 @@ async def state(app, sender=PHONE):
     return await graph.snapshot(await graph.threads.current(sender))
 
 
-def event(db, thread_id, version, *, sender=PHONE, update_due=False, name="preparing"):
+def event(db, thread_id, version, *, sender=PHONE, update_due=False, name="preparing", started=False, order_number=ORDER):
     ticket = str(uuid4())
     db.claims[ticket] = {
         "result": "claimed", "ticket": ticket, "subscription_id": str(uuid4()),
-        "order_number": ORDER, "chat_thread_id": thread_id, "version": version,
+        "order_number": order_number, "chat_thread_id": thread_id, "thread_started": started, "version": version,
         "milestone": {"state": name}, "destination": sender, "update_due": update_due,
         "events": [{"id": 1, "event_key": "restaurant_accepted", "created_at": "2026-12-07T20:00:00Z"}],
     }
@@ -69,7 +71,7 @@ def wake(app, ticket):
         assert client.post("/order-event-wake", headers={"X-Ordelo-Event": ticket}).status_code == 204
 
 
-async def test_named_first_message_answers_question_and_registers_entry_on_chat_thread():
+async def test_named_first_message_answers_question_without_resolving_shopping_location():
     lookup = SimpleNamespace(read=AsyncMock(return_value={"towns": [{"display_name": "Bromley"}]}))
     model = FakeModel(call("list_towns"), call("send_welcome_message", answer="Yes, we cover Bromley."))
     db = ClaimDb()
@@ -77,12 +79,10 @@ async def test_named_first_message_answers_question_and_registers_entry_on_chat_
     await deliver(app, wa, "Do you cover Bromley?")
     await deliver(app, wa, "Do you cover Bromley?")
     sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya! Welcome to Ordelo.")
-    assert "Yes, we cover Bromley." in sent["text"]
-    token = sent["url"].removeprefix(f"{BASE}/town?via=wa&entry=")
-    assert len(token) == 43 and sent["button"] == "Open menu"
-    assert db.entries == [{"p_token_hash": hashlib.sha256(token.encode()).hexdigest(),
-                           "p_destination": PHONE, "p_chat_thread_id": await runner(app).threads.current(PHONE)}]
+    assert sent["text"] == ("Hi, Priya! Tap Open menu.\nLinked orders get updates here. Reply STOP to opt out."
+                            "\n\nYes, we cover Bromley.")
+    assert [button.title for button in sent["buttons"]] == ["Open menu"]
+    assert not [name for name, _ in db.requests if name.startswith(("ordelo_wa_entry", "ordelo_wa_profile"))]
     observed = await state(app)
     assert any(isinstance(msg, HumanMessage) and msg.content == "Do you cover Bromley?" for msg in observed["messages"])
     assert any(msg.content == "Call tool send_welcome_message" for msg in observed["messages"])
@@ -118,23 +118,27 @@ async def test_order_event_without_send_is_seen_by_next_turn():
     assert any(isinstance(msg, SystemMessage) and "restaurant_accepted" in msg.content for msg in model.inputs[-1])
 
 
-async def test_versions_and_cross_customer_binding():
+@pytest.mark.parametrize("terminal, update_text", [
+    ("delivered", "Your order was delivered."),
+    ("collected", "Your order was collected."),
+    ("cancelled", "Your order was cancelled."),
+])
+async def test_duplicate_and_older_versions_do_not_send_or_change_retention(terminal, update_text):
     db = ClaimDb()
     app, wa = build(db=db, model=FakeModel(call("send_welcome_message"), call("send_welcome_message")))
     await deliver(app, wa, "Hi")
     await deliver(app, wa, "Hi", mid="other", sender=OTHER)
     tid = await runner(app).threads.current(PHONE)
-    latest = event(db, tid, 7, update_due=True, name="delivered")
+    latest = event(db, tid, 7, update_due=True, name=terminal)
     wake(app, latest)
     for version in [7, 6]:
         wake(app, event(db, tid, version, update_due=True))
     wake(app, latest)
-    wake(app, event(db, tid, 8, sender=OTHER, update_due=True))
     snapshot = await state(app)
     assert snapshot["linked_orders"][ORDER]["version"] == 7 and not snapshot["retain_thread"]
     assert not (await state(app, OTHER)).get("linked_orders")
-    assert len(wa.sent) == 3 and wa.sent[-1]["text"].endswith("Your order was delivered.")
-    assert [request["p_accepted"] for request in db.finished] == [True, False, False, False]
+    assert len(wa.sent) == 3 and wa.sent[-1]["text"].endswith(update_text)
+    assert [request["p_accepted"] for request in db.finished] == [True, False, False]
 
 
 async def test_model_outage_stop_waits_for_yes_and_events_still_run():
@@ -192,19 +196,30 @@ async def test_return_token_is_only_handed_to_its_tool():
     assert "009031" not in str(model.inputs) and "009031" in wa.sent[0]["text"]
 
 
-async def test_details_wake_persists_to_exact_claimed_chat_without_model():
+@pytest.mark.parametrize("thread_started, milestone", [(False, "preparing"), (True, "preparing"), (True, "delivered")])
+async def test_details_wake_persists_to_resolved_chat_without_model(thread_started, milestone):
     db = ClaimDb()
     app, wa = build(db=db)
     thread = (await runner(app).threads.allocate(PHONE, touch=True))["thread_id"]
     ticket = str(uuid4())
-    claim = {"kind": "code", "chat_thread_id": thread, "destination": PHONE, "order_number": ORDER}
+    claim = {"kind": "code", "chat_thread_id": thread, "destination": PHONE,
+             "order_number": ORDER, "thread_started": thread_started}
+    if thread_started:
+        claim["milestone"] = {"state": milestone}
     db.details["ordelo_wa_rich_claim", ticket] = claim
     with TestClient(app) as client:
         assert client.post("/details-wake", headers={"X-Ordelo-Details": ticket}).status_code == 204
     snapshot = await state(app)
     code = snapshot["private_details"][ORDER]["check_code"]
     assert code in wa.sent[0]["text"] and len(code) == 6
-    assert not snapshot.get("messages")
+    if thread_started:
+        seed, = snapshot["messages"]
+        assert isinstance(seed, SystemMessage) and f"started from an update on order {ORDER}" in seed.content
+        assert snapshot["welcomed"] is True and "wa_name" not in snapshot
+        assert snapshot["retain_thread"] is (milestone == "preparing")
+    else:
+        assert not snapshot.get("messages")
+    assert len(wa.sent) == 1
     assert hashlib.sha256(code.encode()).hexdigest() == db.requests[-1][1]["p_code_hash"]
 
 
@@ -227,7 +242,9 @@ async def test_stale_peer_route_invokes_lifecycle_tool(ask):
         assert client.post("/conversation-idle-wake", json=body).status_code == 404
         assert client.post("/progress-wake").status_code == 404
     assert (await graph.threads.current(PHONE) == thread) is ask
-    assert bool(wa.sent) is ask
+    assert len(wa.sent) == 1
+    if not ask:
+        assert wa.sent[0]["text"] == messages.INACTIVITY_CLOSED
 
 
 async def test_first_reply_without_welcome_call_still_sends_the_named_welcome():
@@ -235,7 +252,7 @@ async def test_first_reply_without_welcome_call_still_sends_the_named_welcome():
     app, wa = build(model=model)
     await deliver(app, wa, "Do you cover Bromley?")
     sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya! Welcome to Ordelo.") and "Yes, we cover Bromley." in sent["text"]
+    assert sent["text"].startswith("Hi, Priya! Tap Open menu.") and "Yes, we cover Bromley." in sent["text"]
     assert (await state(app))["welcomed"]
 
 
@@ -317,16 +334,78 @@ async def test_concurrent_wakes_are_processed_in_claim_order():
     assert (await state(app))["linked_orders"][ORDER]["version"] == 2
 
 
-async def test_stale_route_closes_even_with_checkpoint_retain_thread():
-    """A6: the stale job decides retention from database facts; the peer does not re-check the checkpoint."""
-    app, wa = build(model=FakeModel(call("terminate_conversation", reason="Inactivity")))
+async def test_order_event_starts_a_thread_without_a_welcome():
+    db = ClaimDb()
+    model = FakeModel(call("send_options", text="It's preparing.", options=["Check status"]))
+    app, wa = build(db=db, model=model)
+    graph = runner(app)
+    thread = (await graph.threads.allocate(PHONE, touch=False))["thread_id"]
+    wake(app, event(db, thread, 1, update_due=True, started=True))
+    snapshot = await state(app)
+    assert snapshot["welcomed"] is True and snapshot["retain_thread"] is True
+    assert "wa_name" not in snapshot
+    seed, = snapshot["messages"]
+    assert isinstance(seed, SystemMessage) and f"started from an update on order {ORDER}" in seed.content
+    assert len(wa.sent) == 1 and not model.inputs
+    await deliver(app, wa, "Any news?")
+    assert len(wa.sent) == 2 and wa.sent[-1]["text"] == "It's preparing."
+
+
+async def test_idle_thread_stays_open_until_all_linked_orders_are_terminal():
+    db = ClaimDb()
+    model = FakeModel(call("terminate_conversation", reason="Inactivity"))
+    app, wa = build(db=db, model=model)
+    graph = runner(app)
+    thread = (await graph.threads.allocate(PHONE, touch=False))["thread_id"]
+    other_order = "STRK-ABCD-25"
+    wake(app, event(db, thread, 1, started=True))
+    wake(app, event(db, thread, 1, order_number=other_order))
+    wake(app, event(db, thread, 2, name="collected"))
+    await graph.stale_turn(thread, PHONE, "The chat is stale.")
+    assert (await graph.snapshot(thread))["retain_thread"] is True
+    assert await graph.threads.current(PHONE) == thread
+    assert not model.inputs and not wa.sent
+
+    wake(app, event(db, thread, 2, order_number=other_order, name="cancelled"))
+    assert (await graph.snapshot(thread))["retain_thread"] is False
+    await graph.stale_turn(thread, PHONE, "The chat is stale.")
+    assert await graph.threads.current(PHONE) is None
+    assert len(model.inputs) == 1 and not wa.sent
+
+
+async def test_stale_route_honors_checkpoint_retention_but_closes_silently_at_idle_cap():
+    model = FakeModel()
+    app, wa = build(model=model)
     graph = runner(app)
     thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
     await graph.run(RunContext(PHONE, thread), persist_only=True, message=HumanMessage(content="Hi"),
                     state_update_dict={"retain_thread": True})
     await graph.stale_turn(thread, PHONE, "The chat is stale.")
+    assert await graph.threads.current(PHONE) == thread
+    graph.threads.stale = AsyncMock(return_value="idle_cap")
+    graph.threads.consent_due = AsyncMock(return_value=True)
+    await graph.stale_turn(thread, PHONE, "The chat is stale.")
     assert await graph.threads.current(PHONE) is None
-    assert (await graph.snapshot(thread))["retain_thread"] is True
+    graph.threads.consent_due.assert_not_called()
+    assert not model.inputs and not wa.sent
+
+
+@pytest.mark.parametrize("had_customer_turn, send_failed", [(False, False), (True, False), (True, True)])
+async def test_normal_close_notifies_only_customer_threads(had_customer_turn, send_failed):
+    model = FakeModel(call("terminate_conversation", reason="Inactivity"))
+    app, wa = build(model=model)
+    graph = runner(app)
+    thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
+    message = HumanMessage(content="Hi") if had_customer_turn else SystemMessage(content="Order update")
+    await graph.run(RunContext(PHONE, thread), persist_only=True, message=message)
+    if send_failed:
+        wa.send_message = AsyncMock(side_effect=RuntimeError("WhatsApp unavailable"))
+    await graph.stale_turn(thread, PHONE, "The chat is stale.")
+    assert await graph.threads.current(PHONE) is None
+    if send_failed:
+        wa.send_message.assert_awaited_once_with(to=PHONE, text=messages.INACTIVITY_CLOSED)
+    else:
+        assert [sent["text"] for sent in wa.sent] == ([messages.INACTIVITY_CLOSED] if had_customer_turn else [])
 
 
 @pytest.mark.parametrize("raw,usable", [

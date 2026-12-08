@@ -5,6 +5,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -15,6 +16,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from restaurant_agent_runtime.rest_agent.agent_runner import _repair_malformed_tool_call_tail
 
 from ordelo_wa_agent.graph import AgentState, RunContext, build_graph, customer_input, display_name
+from ordelo_wa_agent.menu_navigation import MENU_TITLES, MenuCallback
 
 CONSENT_STALE_MSG = "Call tool `capture_marketing_consent`: this inactive chat is due for the marketing question."
 THREAD_ID = re.compile(r"ORDELO_WA-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -35,21 +37,17 @@ class ThreadDatabase:
     async def allocate(self, sender: str, *, touch: bool) -> dict:
         return await self.call("SELECT public.ordelo_wa_thread_for_turn(%s, %s)", (sender, touch))
 
-    async def owns_active(self, thread_id: str, sender: str) -> bool:
-        return await self.call(
-            "SELECT EXISTS (SELECT 1 FROM public.thread WHERE thread_id = %s AND recipient = %s "
-            "AND agent = 'ORDELO_WA' AND is_active IS TRUE)", (thread_id, sender),
-        )
-
     async def current(self, sender: str) -> str | None:
         result = await self.call("SELECT public.ordelo_wa_thread_current(%s)", (sender,))
         return result.get("thread_id") if result.get("result") == "active" else None
 
-    async def stale(self, thread_id: str, sender: str) -> bool:
+    async def stale(self, thread_id: str, sender: str) -> str | None:
         return await self.call(
-            "SELECT EXISTS (SELECT 1 FROM public.thread WHERE thread_id = %s AND recipient = %s "
-            "AND agent = 'ORDELO_WA' AND is_active IS TRUE "
-            "AND last_access_dtts < CURRENT_TIMESTAMP - interval '10 minutes')", (thread_id, sender),
+            "SELECT (SELECT CASE WHEN last_access_dtts <= CURRENT_TIMESTAMP - interval '24 hours' THEN 'idle_cap' "
+            "WHEN last_access_dtts < CURRENT_TIMESTAMP - make_interval(mins => public.ordelo_wa_stale_minutes()) "
+            "THEN 'idle' END FROM public.thread WHERE thread_id = %s AND recipient = %s "
+            "AND agent = 'ORDELO_WA' AND is_active IS TRUE)",
+            (thread_id, sender),
         )
 
     async def close(self, thread_id: str) -> str:
@@ -105,11 +103,15 @@ class GraphRunner:
         return (await graph.aget_state(config)).values
 
     async def customer_turn(self, sender, message_id, wa_name, *, text="", pin=None,
-                            callback=None, callback_context=None):
+                            callback=None, callback_context=None, menu_callback: MenuCallback | None = None,
+                            check_status: bool = False, check_order: str | None = None):
+        now = self.services.clock().astimezone(UTC)
         try:
             async with self.locked(sender):
-                if callback:
+                if callback or menu_callback or check_status or (pin is not None and callback_context):
                     thread_id = await self.threads.current(sender)
+                    if check_status and not thread_id:
+                        thread_id = (await self.threads.allocate(sender, touch=True)).get("thread_id")
                 else:
                     thread_id = (await self.threads.allocate(sender, touch=True)).get("thread_id")
                 if not THREAD_ID.fullmatch(thread_id or ""):
@@ -119,21 +121,29 @@ class GraphRunner:
                             bool(wa_name), display_name(wa_name) is not None)
                 if callback:
                     content = "[STOP confirmation choice]" if callback.action == "/OrdeloStop" else "[Marketing choice]"
+                elif menu_callback:
+                    content = f"[{MENU_TITLES[menu_callback.action]} selected]"
+                elif check_status:
+                    content = "[Check status selected]"
                 await self.run(
-                    RunContext(sender, thread_id, callback=callback, callback_context=callback_context, **fields),
+                    RunContext(sender, thread_id, now=now, callback=callback, callback_context=callback_context,
+                               menu_callback=menu_callback, check_status=check_status, check_order=check_order, **fields),
                     message=HumanMessage(content=content, id=message_id), wa_name=display_name(wa_name),
-                    state_update_dict=None if callback else {"consent_prompt_until": 0},
+                    state_update_dict=None if callback or menu_callback or check_status else {"consent_prompt_until": 0},
                 )
         except Exception as exc:
             logger.warning("ordelo_wa: customer turn failed error_type={}", type(exc).__name__)
 
     async def stale_turn(self, thread_id: str, sender: str, system_msg: str):
         async with self.locked(sender):
-            if not await self.threads.stale(thread_id, sender):
+            stale = await self.threads.stale(thread_id, sender)
+            if not stale:
+                return
+            if stale == "idle_cap":
+                await self.threads.close(thread_id)
                 return
             state = await self.snapshot(thread_id)
-            # A6: the stale job decides retention from database facts; retain_thread is only agent context.
-            if not state:
+            if not state or state.get("retain_thread") is True:
                 return
             if (state.get("pending_stop") or {}).get("expires", 0) > time.time():
                 return  # an unanswered STOP card keeps its exact thread open for the Yes/No tap
@@ -142,7 +152,7 @@ class GraphRunner:
             if state.get("consent_prompt_until", 0) > time.time():
                 return
             await self.run(
-                RunContext(sender, thread_id, stale=True),
+                RunContext(sender, thread_id, stale=True, now=self.services.clock().astimezone(UTC)),
                 message=SystemMessage(content=CONSENT_STALE_MSG if ask else system_msg),
                 state_update_dict={"ask_for_consent": ask},
             )
@@ -164,13 +174,19 @@ class GraphRunner:
             updates["wa_name"] = wa_name
         if message is not None:
             updates["messages"] = [message]
-        if not persist_only and not state.get("welcomed") and not context.stale and not context.callback:
+        if not persist_only and not state.get("welcomed") and not (
+            context.stale or context.callback or context.menu_callback or context.check_status
+        ):
             updates.setdefault("messages", []).insert(0, SystemMessage(
                 content="Call tool send_welcome_message", id="ordelo-welcome-seed",
             ))
+        if persist_only and context.private_kind:
+            # Checkpoint the seed and private details before the send node runs.
+            return await graph.ainvoke(updates, config, context=context, durability="sync")
         if updates:
             await graph.aupdate_state(config, updates, as_node="record")
-        if persist_only and not context.private_kind:
+        if persist_only:
             return
         await _repair_malformed_tool_call_tail(graph, config)
-        return await graph.ainvoke({"messages": []}, config, context=context)
+        durability = "sync" if context.menu_callback or context.pin is not None else "async"
+        return await graph.ainvoke({"messages": []}, config, context=context, durability=durability)

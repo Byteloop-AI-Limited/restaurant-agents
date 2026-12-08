@@ -3,7 +3,7 @@
 The peer uses ordelo_wa_status, ordelo_wa_order_event_claim/finish,
 ordelo_wa_rich_claim, ordelo_wa_private_link_claim and ordelo_wa_handover_claim; graph.py calls
 ordelo_wa_redeem_invitation, ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc.
-Only the claims supply the destination and exact linked chat thread.
+Each claim resolves the subscription destination and its current chat thread.
 """
 
 import asyncio
@@ -11,9 +11,13 @@ import hashlib
 import re
 import secrets
 import time
+from datetime import datetime
 from typing import Any
 
 from loguru import logger
+from pywa.types import Button
+
+from ordelo_wa_agent.timing import PICKUP_ESTIMATE_STATES, WALL_TIME, order_timing
 
 
 PHONE = re.compile(r"[1-9][0-9]{6,14}")
@@ -67,7 +71,7 @@ HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when
 HANDOVER_STATES = ("rider_assigned", "on_its_way")
 
 
-def render(state: dict[str, Any]) -> str:
+def render(state: dict[str, Any], *, include_pickup: bool = True) -> str:
     """A state this peer doesn't know yet (SQL applied before the peer) still renders, generically."""
     name = state.get("state")
     label = _LABELS.get(name, UPDATED)
@@ -78,7 +82,8 @@ def render(state: dict[str, Any]) -> str:
         if state.get("payment") in _PAYMENT:
             label += " " + _PAYMENT[state["payment"]]
     pickup = state.get("pickup")
-    if pickup and re.fullmatch(r"[0-2][0-9]:[0-5][0-9]", pickup):
+    if (include_pickup and name in PICKUP_ESTIMATE_STATES
+            and isinstance(state.get("collection"), bool) and isinstance(pickup, str) and WALL_TIME.fullmatch(pickup)):
         subject = "Collection" if state["collection"] else "Restaurant pickup"
         label += f" {subject} estimate: {pickup} UK time."
     return f"{state['order_number']} · {label}"
@@ -98,6 +103,13 @@ def render_details(details: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+def _order_start(claim: dict) -> str:
+    return (
+        f"This conversation started from an update on order {claim['order_number']}; "
+        "the customer's earlier chat is in a closed thread"
+    )
+
+
 class Progress:
     def __init__(self, db: Any, wa: Any, storefront: Any) -> None:
         self.db, self.wa, self.storefront = db, wa, storefront
@@ -108,10 +120,31 @@ class Progress:
     async def rpc(self, name: str, **params: Any) -> Any:
         return await asyncio.to_thread(lambda: self.db.rpc(name, params).execute().data)
 
-    async def status(self, sender: str, order_number: str | None) -> dict:
+    async def status(self, sender: str, order_number: str | None, *, now: datetime | None = None) -> dict:
         rows = await self.rpc("ordelo_wa_status", p_sender=sender, p_order_number=order_number)
         if not rows:
             return {"message": NO_ACCESS}
+        if now is not None:
+            orders = []
+            for row in rows:
+                timing = order_timing(row, now)
+                collection = row.get("collection")
+                raw_timing = row.get("timing")
+                has_pickup_timestamp = isinstance(raw_timing, dict) and raw_timing.get("pickup_at") is not None
+                text = render(row, include_pickup=not has_pickup_timestamp)
+                if "pickup_at" in timing:
+                    subject = "Collection" if collection else "Restaurant pickup"
+                    text += f" {subject} estimate: {timing['pickup_at']}."
+                    if timing.get("pickup_estimate_status") == "passed":
+                        text += " That estimate has passed."
+                orders.append({
+                    "order_number": row["order_number"],
+                    "progress": text,
+                    "state": row.get("state") if row.get("state") in _LABELS else None,
+                    "mode": ("collection" if collection else "delivery") if isinstance(collection, bool) else None,
+                    "timing": timing,
+                })
+            return {"orders": orders}
         return {"orders": [
             {"order_number": row["order_number"], "progress": render(row),
              "details": render_details(row.get("details"))}
@@ -128,7 +161,7 @@ class Progress:
         """Claim, record, send when due and finish one ticket; True when a handover claim should follow."""
         from langchain_core.messages import SystemMessage
 
-        from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
+        from ordelo_wa_agent.graph import RunContext, button_payload, order_record, retain_orders
         from ordelo_wa_agent.runner import THREAD_ID
 
         claim = await self.rpc("ordelo_wa_order_event_claim", p_ticket=ticket)
@@ -141,8 +174,6 @@ class Progress:
             if not THREAD_ID.fullmatch(thread_id) or not PHONE.fullmatch(sender):
                 return
             async with runner.locked(sender):
-                if not await runner.threads.owns_active(thread_id, sender):
-                    return
                 state = await runner.snapshot(thread_id)
                 order_number = claim["order_number"]
                 orders = dict(state.get("linked_orders") or {})
@@ -154,15 +185,23 @@ class Progress:
                 text = render({**milestone, "order_number": order_number})
                 event_keys = ", ".join(item["event_key"] for item in claim["events"])
                 history = f"Order event: {text}" + (f" Recorded events: {event_keys}." if event_keys else "")
+                updates = {"linked_orders": orders, "retain_thread": retain_orders(orders)}
+                if claim.get("thread_started"):
+                    updates["welcomed"] = True
+                    history = f"{_order_start(claim)}. {history}"
                 context = RunContext(sender, thread_id)
                 await runner.run(
                     context, message=SystemMessage(content=history), persist_only=True,
-                    state_update_dict={"linked_orders": orders, "retain_thread": retain_orders(orders)},
+                    state_update_dict=updates,
                 )
                 if claim["update_due"]:
                     if (state.get("pending_stop") or {}).get("expires", 0) > time.time():
                         text += "\nUse the Yes or No buttons on the stop request to choose whether updates continue."
-                    await runner.services.send_options(context, text, ["Check status", "Stop updates"])
+                    await self.wa.send_message(to=sender, text=text, buttons=[
+                        Button(title="Check status",
+                               callback_data=button_payload("/OrdeloCheckStatus", order_number=order_number)),
+                        Button(title="Stop updates", callback_data=button_payload("/OrdeloOption", label="Stop updates")),
+                    ])
                 accepted = True
                 handover = milestone.get("state") in HANDOVER_STATES
         finally:
@@ -191,13 +230,14 @@ class Progress:
         await self._handover(ticket, runner)
 
     async def _handover(self, ticket: str, runner: Any) -> None:
-        # The claim names its chat thread (A3); _release checks it is still the destination's active thread.
         claim = await self.rpc("ordelo_wa_handover_claim", p_ticket=ticket)
         if (claim and re.fullmatch(r"[0-9]{1,8}", str(claim.get("code") or ""))):
             await self._release(runner, claim, "handover_code", str(claim["code"]))
 
     async def _release(self, runner: Any, claim: dict, kind: str, value: str) -> None:
-        from ordelo_wa_agent.graph import RunContext
+        from langchain_core.messages import SystemMessage
+
+        from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
         from ordelo_wa_agent.runner import THREAD_ID
 
         thread_id, sender = claim.get("chat_thread_id"), claim.get("destination")
@@ -205,12 +245,19 @@ class Progress:
             return
         order = claim["order_number"]
         async with runner.locked(sender):
-            if not await runner.threads.owns_active(thread_id, sender):
-                return
             state = await runner.snapshot(thread_id)
             details = dict(state.get("private_details") or {})
             details[order] = {**details.get(order, {}), kind: value}
+            updates = {"private_details": details}
+            message = None
+            if claim.get("thread_started"):
+                updates["welcomed"] = True
+                orders = dict(state.get("linked_orders") or {})
+                if "milestone" in claim and order not in orders:
+                    orders[order] = order_record(order, claim["milestone"])
+                    updates.update(linked_orders=orders, retain_thread=retain_orders(orders))
+                message = SystemMessage(content=_order_start(claim))
             await runner.run(
                 RunContext(sender, thread_id, private_kind=kind, private_order=order), persist_only=True,
-                state_update_dict={"private_details": details},
+                message=message, state_update_dict=updates,
             )

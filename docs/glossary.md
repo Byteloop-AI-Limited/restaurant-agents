@@ -45,7 +45,7 @@ integration with external payment and fulfilment systems.
 ### Chat Thread
 
 One Ordelo WhatsApp conversation with one customer number in the Peer
-Application, from its first message until it is closed. It is the `ORDELO_WA`
+Application, from its first customer message or order update until closure. It is the `ORDELO_WA`
 Thread that the peer's conversation graph runs on, distinct from a web thread.
 
 ### ContextSchema
@@ -174,12 +174,10 @@ One node in the standard LangGraph: `triage_agent`, `delivery_agent`, or
 
 One versioned row of OrdeloAgent's `ordelo_wa_order_event` queue for a Linked
 Order: a milestone snapshot plus the order's customer events not yet carried by
-an earlier row, addressed to the Chat Thread recorded on the order's
-subscription. Versions rise per order. The Peer Application claims it by ticket
-and records it in that thread's `AgentState`, sending an update only when one
-is due. A newer row supersedes a pending one and carries its events forward; a
-row whose Chat Thread is no longer active is dropped. A version at or below the
-one already recorded changes nothing.
+an earlier row. Versions rise per order. The claim resolves the current Chat Thread for the
+subscription's destination, opening a thread when needed. The Peer Application records the
+event there and sends an update when one is due. A newer pending row carries forward a superseded
+row's events. Versions already recorded or older leave the thread state unchanged.
 
 ### OrderItem
 

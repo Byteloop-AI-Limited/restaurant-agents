@@ -38,6 +38,9 @@ class FakeConfigDb:
         if name == "ordelo_wa_hint_create":  # S6: a postcode hint for the storefront link
             self.hints = getattr(self, "hints", []) + [args]
             return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "hint_result", True)))
+        if name == "ordelo_wa_profile_town":
+            self.profile_reads = getattr(self, "profile_reads", []) + [args]
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "saved_town", None)))
         assert name in ("ordelo_wa_stop", "ordelo_wa_dual_stop")
         assert args == {"p_sender": PHONE}
         self.stops = getattr(self, "stops", []) + [name]
@@ -97,7 +100,7 @@ def _flatten(kwargs):
     return kwargs
 
 
-def build(phone_id=1001, db=None, *, model=None, threads=None, discovery=None, **extra):
+def build(phone_id=1001, db=None, *, model=None, threads=None, discovery=None, clock=None, wa_factory=None, **extra):
     from langgraph.checkpoint.memory import InMemorySaver
 
     from ordelo_wa_agent.runner import GraphRunner
@@ -110,12 +113,13 @@ def build(phone_id=1001, db=None, *, model=None, threads=None, discovery=None, *
 
     app = create_ordelo_wa_app(
         settings_loader=lambda: make_settings(values(phone_id, **extra), db),
-        wa_factory=lambda *_: wa, runner_factory=lambda _, actions: GraphRunner(
+        wa_factory=wa_factory or (lambda *_: wa), runner_factory=lambda _, actions: GraphRunner(
             actions, threads or FakeThreads(), get_saver,
         ),
         model_factory=lambda _: model, discovery_factory=lambda _: discovery,
+        **({"clock": clock} if clock else {}),
     )
-    return app, wa
+    return app, app.state.ordelo_wa_runtime.wa_client
 
 
 class FakeThreads:
@@ -134,11 +138,8 @@ class FakeThreads:
     async def current(self, sender):
         return self.ids.get(sender)
 
-    async def owns_active(self, thread_id, sender):
-        return self.ids.get(sender) == thread_id
-
     async def stale(self, thread_id, sender):
-        return await self.owns_active(thread_id, sender)
+        return "idle" if self.ids.get(sender) == thread_id else None
 
     async def close(self, thread_id):
         self.ids = {sender: active for sender, active in self.ids.items() if thread_id != active}
@@ -226,9 +227,9 @@ def test_peer_imports_no_restaurant_factory_or_app_package():
         assert not module.startswith("restaurant_agent_runtime.web"), module
     assert not names & {"create_restaurant_app", "RestaurantIdentity", "RestaurantRuntime", "OperationalLookupCache",
                         "GraphAdapter", "ThreadHandler"}
-    # The only outbound HTTP outside WhatsApp is the narrowly scoped S6, S1 and S1a clients.
+    # The only outbound HTTP outside WhatsApp is the narrowly scoped S6 and S1 clients (S1a uses service-role RPCs).
     users = {p.name for p in (Path(__file__).parents[1] / "src/ordelo_wa_agent").rglob("*.py") if "httpx" in p.read_text()}
-    assert users <= {"location.py", "discovery.py", "profile_return.py"}, users
+    assert users <= {"location.py", "discovery.py"}, users
 
 
 def test_default_database_client_uses_the_service_key(monkeypatch):

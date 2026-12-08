@@ -1,12 +1,15 @@
 """Validate and deduplicate Meta updates before passing them to the peer graph."""
 
+import re
 from collections import OrderedDict
-
 
 from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
 
 from ordelo_wa_agent.consent import ConsentData
+from ordelo_wa_agent.menu_navigation import MenuCallback
 from ordelo_wa_agent.progress import PHONE
+
+ORDER_NUMBER = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[0-9]{2}")
 
 
 class InboundHandler:
@@ -35,6 +38,7 @@ class InboundHandler:
         if identity:
             await self._runner.customer_turn(
                 *identity, text=getattr(message, "text", None) or "", pin=getattr(message, "location", None),
+                callback_context=getattr(getattr(message, "reply_to_message", None), "message_id", None),
             )
 
     async def callback(self, client, event):
@@ -44,6 +48,14 @@ class InboundHandler:
         raw = getattr(event, "data", "")
         if not isinstance(raw, str) or len(raw) > 256:
             return
+        context = getattr(getattr(event, "reply_to_message", None), "message_id", None)
+        try:
+            menu = MenuCallback.model_validate_json(raw)
+        except ValueError:
+            pass
+        else:
+            await self._runner.customer_turn(*identity, menu_callback=menu, callback_context=context)
+            return
         consent = ConsentData.parse(raw)
         try:
             if consent:
@@ -52,12 +64,15 @@ class InboundHandler:
                 data = CallbackButtonData.model_validate_json(raw)
         except ValueError:
             return
-        if data.action == "/OrdeloOption" and set(data.model_extra or {}) == {"label"}:
-            label = data.label
-            if isinstance(label, str) and 1 <= len(label) <= 24:
-                await self._runner.customer_turn(*identity, text=label)
+        if data.action == "/OrdeloCheckStatus" and set(data.model_extra or {}) == {"order_number"}:
+            if isinstance(data.order_number, str) and ORDER_NUMBER.fullmatch(data.order_number):
+                await self._runner.customer_turn(*identity, check_status=True, check_order=data.order_number)
+        elif data.action == "/OrdeloOption" and set(data.model_extra or {}) == {"label"}:
+            if data.label == "Check status":
+                await self._runner.customer_turn(*identity, check_status=True)
+            elif data.label in ("STOP", "Stop updates"):
+                await self._runner.customer_turn(*identity, text=data.label)
         elif (data.action in {"/OrdeloStop", "/OrdeloSelectConsent"}
               and set(data.model_extra or {}) == {"token"}
               and isinstance(data.token, str) and 24 <= len(data.token) <= 64):
-            context = getattr(getattr(event, "reply_to_message", None), "message_id", None)
             await self._runner.customer_turn(*identity, callback=data, callback_context=context)

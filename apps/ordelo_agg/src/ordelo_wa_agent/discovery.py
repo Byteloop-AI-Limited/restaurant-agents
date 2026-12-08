@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -19,13 +19,14 @@ class DiscoveryChoice(BaseModel):
     rest_ref: str | None = Field(default=None, max_length=80)
     query: str | None = Field(default=None, min_length=2, max_length=80)
     local_date: date | None = None
+    instant: datetime | None = None
     local_time: str | None = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     mode: Literal["delivery", "collection"] | None = None
 
 
 class CatalogueTown(BaseModel):
-    town_slug: str
-    display_name: str
+    town_slug: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=80)
+    display_name: str = Field(min_length=1, max_length=80)
 
 
 class CatalogueBranch(BaseModel):
@@ -69,6 +70,31 @@ class DiscoveryClient:
             async with httpx.AsyncClient(base_url=origin, follow_redirects=False) as client:
                 return await self._lookup(client, choice, postcode)
 
+    async def shopping_town(self, value: str) -> CatalogueTown | None:
+        """Resolve a town and verify it has a storefront listing from the same catalogue."""
+        async with asyncio.timeout(6):
+            origin = (await self._storefront_base()).rstrip("/")
+            self._validate_origin(origin)
+            async with httpx.AsyncClient(base_url=origin, follow_redirects=False) as client:
+                catalogue = await self._catalogue(client)
+        if isinstance(catalogue, dict):
+            return None
+        town = self._match_town(catalogue, value)
+        if town and any(branch.town_slug == town.town_slug for branch in catalogue.restaurants):
+            return town
+        return None
+
+    @staticmethod
+    def _match_town(catalogue: Catalogue, value: str) -> CatalogueTown | None:
+        wanted = value.strip().casefold()
+        matches = [town for town in catalogue.towns
+                   if wanted in {town.town_slug.casefold(), town.display_name.casefold()}]
+        return matches[0] if len(matches) == 1 else None
+
+    async def _catalogue(self, client) -> Catalogue | dict:
+        raw = await self._read(client, "GET", "/api/web/catalogue")
+        return raw if "error" in raw else Catalogue.model_validate(raw)
+
     @staticmethod
     def _validate_origin(origin: str) -> None:
         parts = urlsplit(origin)
@@ -79,21 +105,19 @@ class DiscoveryClient:
             raise ValueError("Invalid discovery configuration")
 
     async def _lookup(self, client, choice: DiscoveryChoice, postcode: str | None) -> dict:
-        raw = await self._read(client, "GET", "/api/web/catalogue")
-        if "error" in raw:
-            return raw
-        catalogue = Catalogue.model_validate(raw)
+        catalogue = await self._catalogue(client)
+        if isinstance(catalogue, dict):
+            return catalogue
         if choice.operation == "list_towns":
             return {"towns": [town.model_dump() for town in catalogue.towns]}
         town = (choice.town_slug or "").strip().casefold()
         if town:
-            match = next((entry for entry in catalogue.towns
-                          if town in {entry.town_slug.casefold(), entry.display_name.casefold()}), None)
+            match = self._match_town(catalogue, town)
             if not match:
                 return {"error": "unknown_town"}
             branches = [branch for branch in catalogue.restaurants if branch.town_slug == match.town_slug]
         elif choice.operation in {"eligibility", "opening_hours"} or (choice.operation == "search_menu" and choice.rest_ref):
-            branches = list({branch.rest_ref: branch for branch in catalogue.restaurants}.values())
+            branches = catalogue.restaurants
         else:
             return {"error": "unknown_town"}
         if choice.operation == "restaurants_in_town":
@@ -104,14 +128,21 @@ class DiscoveryClient:
                 label.casefold() for label in (branch.rest_ref, branch.restaurant_slug, branch.display_name, *branch.aliases)
             }]
             if len(branches) != 1:
-                return {"error": "ambiguous_restaurant" if branches else "unknown_restaurant"}
+                # A branch reference can appear more than once in the catalogue
+                # for different town pages. Keep name collisions across branches.
+                unique = {(branch.rest_ref, branch.menu_id): branch for branch in branches}
+                if len(unique) != 1:
+                    return {"error": "ambiguous_restaurant" if branches else "unknown_restaurant"}
+                branches = list(unique.values())
         if choice.operation == "search_menu":
             return await self._search(client, branches, choice.query)
         if choice.operation == "opening_hours":
             if len(branches) != 1 or choice.local_date is None:
                 return {"error": "unknown_restaurant"}
             params = {"date": choice.local_date.isoformat()}
-            if choice.local_time:
+            if choice.instant is not None:
+                params["instant"] = choice.instant.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            elif choice.local_time:
                 params["time"] = choice.local_time
             if choice.mode:
                 params["mode"] = choice.mode

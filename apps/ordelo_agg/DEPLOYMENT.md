@@ -40,8 +40,7 @@ scripts/run-agent.sh --app ordelo_agg   # port 3101; use another port if a resta
 
 ## Disable and roll back
 
-**Version guard.** For full-release rollout, mixed versions or an unknown manifest, follow [full-release cutover and mixed-version recovery](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#cutover-and-mixed-version-recovery). A previous image is eligible only if the manifest proves both STOP effects and compatible grants, quote guards and payment ownership across the restored routes. If no dual-STOP-capable path is available, isolate both Meta ingress and outbound wakes and record opt-out unavailability. Keep the member command unregistered and denied on restore. Restore compatible signed guest profile operations only under the manifest.
-
+**Version guard.** For full-release rollout, mixed versions or an unknown manifest, follow [full-release cutover and mixed-version recovery](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#cutover-and-mixed-version-recovery). A previous image is eligible only if the manifest proves both STOP effects and compatible grants, quote guards and payment ownership across the restored routes. If no dual-STOP-capable path is available, isolate both Meta ingress and outbound wakes and record opt-out unavailability. Keep the member command unregistered and denied on restore.
 The instructions below apply only to a verified ADR-0029 (graph) deployment and matching SQL, grants and callers. The [dated operations runbook](../../../OrdeloAgent/docs/ordelo-wa-operations.md#3-stop-sends) uses the old `ordelo_wa_stop`, which stops order updates only.
 
 Point the Ordelo number's webhook away from this app. Roll back with `fly deploy` of the previous image.
@@ -61,8 +60,7 @@ service-role RPC (`ordelo_wa_order_event_claim` / `_finish`, `ordelo_wa_rich_cla
 `ordelo_wa_handover_claim`); only the claim supplies the destination and the exact linked chat thread.
 `/progress-wake` and `/conversation-idle-wake` no longer exist.
 The request carries no customer data. The peer sends only progress and pickup estimates using the same
-WhatsApp client as the shopping reply. The order-event and details paths need no additional secret (the saved-address
-command secrets are listed below).
+WhatsApp client as the shopping reply. The order-event, details and saved-address paths need no additional secret.
 
 Progress is live for every web order once deployed (no switch). Saved details (S1a): a message carrying
 `ORDELO-ME-<token>` from a checkout page is claimed with `ordelo_wa_profile_check_claim`, and the peer replies in that
@@ -79,20 +77,20 @@ views from the same HTTPS storefront as the menu card
 (`RESTAURANT_MENU_APP_URL`). Discovery uses no shared credential. The peer
 limits reads; a failed lookup returns `{"error": "unavailable"}` to the model, which answers from that result.
 
-For the pre-checkout guest flow, set `ordelo_profile_command_origin` to the
-approved OrdeloAgent HTTPS origin. The current assertion key ID and key
-(`ordelo_profile_command_current_id` and `ordelo_profile_command_current_key`)
-match the backend, and `ordelo_profile_command_replay_key` stays stable across
-signature-key changes. Keep the browser and code-digest credentials with their
-respective backend callers. Verify guest proof and both SQL capability roles
-before enabling peer issuance. The guest must enter the WhatsApp code and
-matching full postcode in the browser before seeing the address.
+The pre-checkout guest flow (S1a) needs no peer setting or key and is live once
+deployed. The peer calls `ordelo_wa_return_issue` and
+`ordelo_wa_return_challenge_claim` with its service-role REST client
+(`profile_return.py`), passing only plain sha256 hex digests of the continuation
+token and the 6-digit code it generates. Apply OrdeloAgent
+`ordering/ordelo_wa_profile_return.sql` first; it owns the limits. The guest
+must enter the WhatsApp code and matching full postcode in the browser before
+seeing the address.
 
 This guide describes the ADR-0029 graph peer. For the next deployment, use the [cross-project implementation and release plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md) to align the peer image, SQL contracts, backend, storefront and payment configuration. Record the actual revisions and approved disable/restore controls in the [release manifest](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#revision-manifest-and-preflight).
 
 The peer maintainer records the selected model, scoped credential reference and measured runtime limits. The storefront owner records the public storefront origin and read contract. The release lead sets and verifies greeting, follow-up and fallback thresholds and zero scope violations. Use the [proposed starting values in master §1](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md#1-extend-the-existing-peer-entrypoint). Without model settings customer turns fail as in SFCS (no fixed reply); the STOP Yes/No card and order-event and details wakes still run.
 
-The coordinated release enables signed `profile.return.issue` and `profile.return.challenge.claim` for guest saved details. Membership work is limited to the provider-neutral schema, verified-principal and authorization contracts, and offline checks. The candidate has no member issuer, email/SMTP dependency, member traffic, buyer cookies or history collection. Keep `member.challenge.claim` off the dispatcher and deny it even with a valid signature. [G7 boundary](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#membership-preparation-and-g7)
+The coordinated release enables the guest saved-details RPCs `ordelo_wa_return_issue` and `ordelo_wa_return_challenge_claim`. Membership work is limited to the provider-neutral schema, verified-principal and authorization contracts, and offline checks. The candidate has no member issuer, email/SMTP dependency, member traffic, buyer cookies or history collection. Keep `member.challenge.claim` off the dispatcher and deny it even with a valid signature. [G7 boundary](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#membership-preparation-and-g7)
 
 ## Conversation graph (7 December 2026, ADR-0029)
 
@@ -105,9 +103,16 @@ fallback. Replies go through action tools (menu link, up to 3 buttons, list, Yes
 (towns, restaurants, menu search, hours, eligibility, order status). STOP always gets a Yes/No card, also during a
 model outage; only Yes runs the opt-out. ORDELO-INV/ME/RETURN tokens go straight to their tool out of band.
 
-Order events update the linked order in the checkpoint without a model call and send the update text only when the
-claim says `update_due`. `retain_thread` stays true while a linked order is open. Stale threads arrive from
-`job_terminate_stale_active_threads_new()` at `POST /thread-hooks/ORDELO_WA/terminate-stale-active-threads`
-(SFCS body, 202); the agent then asks for marketing consent or closes the thread.
+Order events update the linked order's checkpoint without a model call. The claim resolves the subscription
+destination to the current ORDELO_WA thread and starts one if needed. Order-started threads begin with order
+context and skip the welcome. The peer sends the update text when `update_due` is true. Rich details, private
+links and handover claims resolve their destination the same way.
 
-Apply the matching OrdeloAgent SQL (order-event queue, chat_thread_id columns, stale-thread job) before this image.
+The latest root checkpoint's `retain_thread` stays true while a linked order is open. Stale candidates arrive
+from `job_terminate_stale_active_threads_new()` at `POST /thread-hooks/ORDELO_WA/terminate-stale-active-threads`
+(SFCS body, 202). After the configured idle period (default 10 minutes), the peer asks for consent when due or
+closes with a notice if the customer wrote in the thread. At 24 hours the peer closes silently, regardless of
+the checkpoint flag or pending card.
+
+Apply the matching OrdeloAgent SQL for the destination allocator, sending claims, entry flow and stale-thread
+job before deploying this image.

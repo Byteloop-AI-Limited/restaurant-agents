@@ -43,6 +43,7 @@ async def pg():
                     last_access_dtts timestamp DEFAULT current_timestamp
                 );
                 CREATE TABLE public.ordelo_wa_subscription (destination text, stopped_at timestamptz);
+                CREATE TABLE public.ordelo_config (config_key text PRIMARY KEY, config_value text);
                 """)
                 for role in ("anon", "authenticated", "service_role"):
                     await conn.execute(
@@ -121,3 +122,25 @@ async def test_pg_consent_card_closes_only_its_issuing_thread(pg, choice):
     assert (await graph.snapshot(thread))["ask_for_consent"] is False
     follow = await graph.threads.allocate(PHONE, touch=True)
     assert follow["thread_id"] != thread
+
+
+async def test_pg_details_send_keeps_the_order_start_message(pg):
+    db, wa = ClaimDb(), FakeWa("test")
+    app = postgres_app(pg, None, db, wa)
+    graph = runner(app)
+    thread = (await graph.threads.allocate(PHONE, touch=False))["thread_id"]
+    ticket = str(uuid4())
+    order = "STRK-ABCD-12"
+    db.details["ordelo_wa_rich_claim", ticket] = {
+        "kind": "code", "destination": PHONE, "chat_thread_id": thread, "thread_started": True,
+        "order_number": order, "milestone": {"state": "delivered"},
+    }
+
+    await graph.services.progress.details(ticket, graph)
+
+    snapshot = await graph.snapshot(thread)
+    assert snapshot["welcomed"] is True
+    assert snapshot["retain_thread"] is False
+    assert len(wa.sent) == 1
+    seed, = snapshot["messages"]
+    assert f"started from an update on order {order}" in seed.content

@@ -75,3 +75,6 @@ class Storefront:
 
     async def link(self, town: str | None) -> str:
         return shopping_link(await self.base(), town)
+
+    async def order_finder(self) -> str:
+        return f"{await self.base()}/orders/find"

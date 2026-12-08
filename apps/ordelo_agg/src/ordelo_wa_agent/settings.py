@@ -13,8 +13,8 @@ Keys (lowercase, in the agent secret):
                     used by the conversation graph (ADR-0029). If they cannot be read, customer turns fail as in SFCS
                     (no fixed reply); STOP still gets its Yes/No card and order events still run.
 
-Shopping links and public discovery use the storefront base from ordelo_config. Signed saved-address
-commands use the separately configured OrdeloAgent origin and server-side credentials.
+Shopping links and public discovery use the storefront base from ordelo_config. Saved-address return (S1a) uses the
+same service-key REST client (profile_return.py); it needs no extra key.
 """
 
 from dataclasses import dataclass, field
@@ -33,10 +33,6 @@ class OrdeloWaSettings:
     towns: tuple[str, ...] = ()
     pg: Any = field(default=None, repr=False)  # PgSetting: owns the direct-DSN pool for conversation threads
     llm: Any = field(default=None, repr=False)  # LLMSettings for follow-ups, or None (model branch disabled)
-    profile_command_origin: str = ""
-    profile_command_key_id: str = ""
-    profile_command_key: str = field(default="", repr=False)
-    profile_command_replay_key: str = field(default="", repr=False)
 
     @property
     def inbox(self) -> str:
@@ -61,16 +57,10 @@ def settings_from_values(values: Mapping[str, Any],
     raw_towns = str(values.get("ordelo_wa_towns") or "")
     towns = tuple(t.strip().lower() for t in raw_towns.split(",") if t.strip())
     llm = _llm(values)
-    profile = {
-        "profile_command_origin": str(values.get("ordelo_profile_command_origin") or ""),
-        "profile_command_key_id": str(values.get("ordelo_profile_command_current_id") or ""),
-        "profile_command_key": str(values.get("ordelo_profile_command_current_key") or ""),
-        "profile_command_replay_key": str(values.get("ordelo_profile_command_replay_key") or ""),
-    }
     if database_client is not None:
-        return OrdeloWaSettings(waba=waba, database_client=database_client(values), towns=towns, llm=llm, **profile)
+        return OrdeloWaSettings(waba=waba, database_client=database_client(values), towns=towns, llm=llm)
     pg = _pg(values)
-    return OrdeloWaSettings(waba=waba, database_client=pg.client, towns=towns, pg=pg, llm=llm, **profile)
+    return OrdeloWaSettings(waba=waba, database_client=pg.client, towns=towns, pg=pg, llm=llm)
 
 
 def _llm(values: Mapping[str, Any]) -> Any:

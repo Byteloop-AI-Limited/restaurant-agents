@@ -1,19 +1,18 @@
-"""Fixed customer texts. No model writes these.
+"""Fixed customer copy for the peer conversation."""
 
-The welcome (graph.send_welcome_message) is GREETING_NAMED or GREETING, then the link's menu line (MENU, MENU_TOWN,
-MENU_HINT or LOCATION_UNKNOWN_CARD), then any answer to the first message, then UPDATES_NOTE when the link carries an
-entry token. The link itself is only ever in the card's single "Open menu" button, never in a body.
-"""
+ENTRY_UNAVAILABLE = "We can't open the menu right now. Please try again later."
+UPDATES_NOTE = "\nOrder updates are available at checkout. Reply STOP to opt out."
+WELCOME_UPDATES = "Linked orders get updates here. Reply STOP to opt out."
 
-ENTRY_UNAVAILABLE = "Sorry, we can't start an order from WhatsApp right now. Please try again a little later."
-UPDATES_NOTE = "\nOrder with this link and we'll send your order updates to this chat. Reply STOP to turn them off."
+GREETING_NAMED = "Hi, {name}! Tap Open menu."
+GREETING = "Hi! Tap Open menu."
 
-# Welcome greeting: once per new conversation, with the WhatsApp display name when it is usable.
-GREETING_NAMED = "Hi, {name}! Welcome to Ordelo."
-GREETING = "Hi! Welcome to Ordelo."
+INACTIVITY_CLOSED = "We're ending this chat due to inactivity. Send us a message any time to start again."
 
-# Menu card lines (what the "Open menu" button does for this link).
-MENU = "Tap Open menu to browse local restaurants and place an order."
-MENU_TOWN = "Tap Open menu to see restaurants in {town} and order."
-MENU_HINT = "We've filled in {postcode}: tap Open menu, check it and press Go."
-LOCATION_UNKNOWN_CARD = "We couldn't find a postcode for that location. Choose your town and enter your postcode there."
+MENU = "Choose a town to browse local restaurants."
+MENU_TOWN = "Browse restaurants in {town}."
+MENU_HINT = "Check the suggested postcode to find restaurants near you."
+LOCATION_UNKNOWN_CARD = "Enter your postcode or choose a town to find restaurants near you."
+LOCATION_CHOICES = "What's your postcode? You can also share your location or browse towns."
+REQUEST_LOCATION = "Share your location to suggest a postcode for the menu."
+ORDER_FINDER = "Use Ordelo's order finder to verify and open a previous order."
