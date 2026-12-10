@@ -56,10 +56,9 @@ destination changes, update `HOLD_TOWN` in [hold.py](src/ordelo_wa_agent/hold.py
 and verify the CTA in the webhook test.
 
 Apply [the hold interaction SQL](../../../OrdeloAgent/ordelo_datamodels/ordering/ordelo_wa_hold_interaction.sql)
-before deploying a peer that records senders. The recorder verifies the Meta
-signature with the Ordelo peer's existing app secret. The welcome card can
-still be sent on requests that the existing PyWA routing accepts. The log
-outcome `hold capture result=unverified_webhook` means no sender was saved.
+before deploying a peer that records senders. Capture uses the same incoming
+message and WhatsApp profile name as the welcome card. The existing PyWA
+webhook policy applies to both. [Webhook policy](../../docs/adr/0022-disable-webhook-signature-validation.md)
 
 Run this read-only report as the database owner. It counts one row per public
 WhatsApp number that sent a message after capture started. `wa_name` holds

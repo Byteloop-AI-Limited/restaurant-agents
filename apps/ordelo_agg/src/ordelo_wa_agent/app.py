@@ -37,7 +37,7 @@ from restaurant_agent_runtime.watomation.routers.thread_hooks import (
 from ordelo_wa_agent.discovery import DiscoveryClient
 from ordelo_wa_agent.graph import ConversationActions
 from ordelo_wa_agent.hold import HOLD_CAMPAIGN, WhatsAppHold
-from ordelo_wa_agent.hold_interactions import HoldInteractions, verify_capture_source
+from ordelo_wa_agent.hold_interactions import HoldInteractions
 from ordelo_wa_agent.inbound import InboundHandler
 from ordelo_wa_agent.links import OrderingLinks
 from ordelo_wa_agent.progress import PHONE, Progress
@@ -166,10 +166,7 @@ def create_ordelo_wa_app(
     hold = WhatsAppHold(wa, storefront, clock=lambda: clock().timestamp()) if settings.hold_enabled else None
     hold_interactions = None
     if hold is not None and HOLD_CAMPAIGN is not None:
-        endpoint = getattr(wa, "_webhook_endpoint", None)
-        if isinstance(endpoint, str):
-            verify_capture_source(app, endpoint, settings.waba.waa_app_secret)
-            hold_interactions = HoldInteractions(settings.database_client, HOLD_CAMPAIGN)
+        hold_interactions = HoldInteractions(settings.database_client, HOLD_CAMPAIGN)
     inbound = InboundHandler(settings, wa, runner, hold, hold_interactions)
     app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa, storefront, inbound, runner)
     register_handlers(wa, inbound)

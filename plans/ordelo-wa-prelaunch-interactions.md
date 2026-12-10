@@ -32,7 +32,7 @@ where campaign_key = 'pre-launch-interactions';
 
 - Capture starts when the recorder is deployed with `ORDELO_WA_HOLD=on`. The proposed table starts empty. The current hold does not save historical senders, so the report cannot recover earlier messages from the hold data.
 - Keep the capture key alongside the event-specific hold copy, with no new environment variable. On launch day, `ORDELO_WA_HOLD=off` removes the hold handlers and stops capture. For later maintenance, update the card and set the capture key to `None`. For another measured event, set a fresh campaign key before enabling hold mode again.
-- Require a valid Meta signature for the recording side effect using the Ordelo peer's existing app secret. Verify both valid and invalid signatures using local webhook fixtures. The existing webhook dispatch and welcome remain available under the platform-wide PyWA decision. [Webhook decision](../docs/adr/0022-disable-webhook-signature-validation.md) · [Public hold decision](../docs/adr/0032-ordelo-wa-prelaunch-guard.md)
+- Use the same PyWA message intake for capture and the welcome card. The webhook fixture checks that a message accepted by PyWA sends the personalized card and stores the sender and display name. [Webhook decision](../docs/adr/0022-disable-webhook-signature-validation.md) · [Public hold decision](../docs/adr/0032-ordelo-wa-prelaunch-guard.md)
 - Apply and verify the SQL before deploying the peer. The database change is additive. Roll back the peer if needed and preserve the rows for reporting. [Peer deployment and hold switch](../apps/ordelo_agg/DEPLOYMENT.md#whatsapp-public-hold)
 
 ## Codemap

@@ -1,8 +1,6 @@
 """Exercise Meta webhook parsing, named destinations, timed choices and scoped order follow-ups offline."""
 
 import hashlib
-import hmac
-import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -59,7 +57,7 @@ def peer(monkeypatch):
 
 
 async def post(peer, mid, kind="text", *, body="Hi", ref=None, sender=PHONE, inbox="1001",
-               name="Test Customer", signed=False):
+               name="Test Customer"):
     message = {"from": sender, "id": mid, "timestamp": str(int(peer.now[0].timestamp())), "type": kind}
     if kind == "text":
         message["text"] = {"body": body}
@@ -74,11 +72,9 @@ async def post(peer, mid, kind="text", *, body="Hi", ref=None, sender=PHONE, inb
     payload = {"object": "whatsapp_business_account", "entry": [
         {"id": "test-account", "changes": [{"field": "messages", "value": value}]},
     ]}
-    content = json.dumps(payload).encode()
-    signature = hmac.new(b"secret", content, "sha256").hexdigest() if signed else "test"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=peer.app), base_url="http://test") as client:
-        response = await client.post(peer.wa._webhook_endpoint, content=content,
-                                     headers={"X-Hub-Signature-256": f"sha256={signature}"})
+        response = await client.post(peer.wa._webhook_endpoint, json=payload,
+                                     headers={"X-Hub-Signature-256": "sha256=test"})
     assert response.status_code == 200
 
 
@@ -96,7 +92,7 @@ def card_url(message):
 
 async def test_public_message_returns_the_launch_cta_through_the_meta_webhook(peer):
     p = peer(hold="on")
-    await post(p, "launch-hello", signed=True)
+    await post(p, "launch-hello")
 
     welcome, = p.sends
     assert welcome.body["type"] == "cta_url"
@@ -110,20 +106,19 @@ async def test_public_message_returns_the_launch_cta_through_the_meta_webhook(pe
                                   "p_wa_name": "Test Customer"}]
 
 
-async def test_hold_records_signed_messages_even_when_reply_is_rate_limited(peer):
+async def test_hold_records_messages_even_when_reply_is_rate_limited(peer):
     p = peer(hold="on")
-    await post(p, "forged")
-    await post(p, "callback", "interactive", body="check-status", ref=p.sends[0].id,
-               sender="447700900876", signed=True)
-    await post(p, "wrong-inbox", signed=True, inbox="1002")
+    await post(p, "callback", "interactive", body="check-status", ref="previous-card",
+               sender="447700900876")
+    await post(p, "wrong-inbox", inbox="1002")
     assert not hasattr(p.db, "hold_records")
-    assert len(p.sends) == 2  # unsigned message and signed button still get the card
+    assert len(p.sends) == 1  # the button still gets the card
 
-    await post(p, "first", signed=True, name="Call +447700900123")
-    await post(p, "first", signed=True, name="Call +447700900123")
-    await post(p, "second", signed=True, name="  Priya  ")
+    await post(p, "first", name="Call +447700900123")
+    await post(p, "first", name="Call +447700900123")
+    await post(p, "second", name="  Priya  ")
     assert [record["p_wa_name"] for record in p.db.hold_records] == [None, "Priya"]
-    assert len(p.sends) == 2  # the signed messages inside the cooldown are recorded without extra cards
+    assert len(p.sends) == 2  # the second message is recorded without another card
 
 
 async def test_hold_still_sends_when_recording_fails(peer):
@@ -133,7 +128,7 @@ async def test_hold_still_sends_when_recording_fails(peer):
             raise TimeoutError
 
     p = peer(hold="on", db=FailingRecorderDb())
-    await post(p, "rpc-error", signed=True)
+    await post(p, "rpc-error")
     assert card_url(p.sends[0]) == f"{BASE}/town/orpington?via=wa"
 
 
