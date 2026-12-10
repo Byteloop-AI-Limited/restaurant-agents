@@ -1,5 +1,5 @@
 """Compose the Ordelo WA peer's bound client, LangGraph and wake routes.
-    . Binds one WhatsApp client and registers message, callback, selection and status handlers
+    . Binds one WhatsApp client and registers conversation, status and optional public-hold handlers
     . WhatsApp delivery statuses are logged by message_ref (a short digest), never by wamid or phone
   Functions/Classes
     . OrdeloWaRuntime
@@ -24,6 +24,7 @@ from uuid import UUID
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Response
 from loguru import logger
 from pydantic import BaseModel, Field
+from pywa import filters
 from pywa.handlers import CallbackButtonHandler, CallbackSelectionHandler, MessageHandler, MessageStatusHandler
 
 from restaurant_agent_runtime.watomation.routers.thread_hooks import (
@@ -35,6 +36,8 @@ from restaurant_agent_runtime.watomation.routers.thread_hooks import (
 
 from ordelo_wa_agent.discovery import DiscoveryClient
 from ordelo_wa_agent.graph import ConversationActions
+from ordelo_wa_agent.hold import HOLD_CAMPAIGN, WhatsAppHold
+from ordelo_wa_agent.hold_interactions import HoldInteractions, verify_capture_source
 from ordelo_wa_agent.inbound import InboundHandler
 from ordelo_wa_agent.links import OrderingLinks
 from ordelo_wa_agent.progress import PHONE, Progress
@@ -79,8 +82,19 @@ async def log_message_status(_client, status) -> None:
 
 
 def _register_handlers(wa_client, inbound):
-    wa_client.add_handlers(MessageHandler(inbound), CallbackButtonHandler(inbound.callback),
-                           CallbackSelectionHandler(inbound.callback), MessageStatusHandler(log_message_status))
+    if inbound.hold is not None:
+        guard = filters.new(inbound.hold.matches, name="ordelo_wa_hold")
+        wa_client.add_handlers(
+            MessageHandler(inbound.held_message, guard, priority=10),
+            CallbackButtonHandler(inbound.held, guard, priority=10),
+            CallbackSelectionHandler(inbound.held, guard, priority=10),
+        )
+    wa_client.add_handlers(
+        MessageHandler(inbound),
+        CallbackButtonHandler(inbound.callback),
+        CallbackSelectionHandler(inbound.callback),
+        MessageStatusHandler(log_message_status),
+    )
 
 
 def _default_runner(settings, services):
@@ -149,7 +163,14 @@ def create_ordelo_wa_app(
         progress, model_factory(settings), clock=clock,
     )
     runner = runner_factory(settings, actions)
-    inbound = InboundHandler(settings, wa, runner)
+    hold = WhatsAppHold(wa, storefront, clock=lambda: clock().timestamp()) if settings.hold_enabled else None
+    hold_interactions = None
+    if hold is not None and HOLD_CAMPAIGN is not None:
+        endpoint = getattr(wa, "_webhook_endpoint", None)
+        if isinstance(endpoint, str):
+            verify_capture_source(app, endpoint, settings.waba.waa_app_secret)
+            hold_interactions = HoldInteractions(settings.database_client, HOLD_CAMPAIGN)
+    inbound = InboundHandler(settings, wa, runner, hold, hold_interactions)
     app.state.ordelo_wa_runtime = OrdeloWaRuntime(settings, wa, storefront, inbound, runner)
     register_handlers(wa, inbound)
 

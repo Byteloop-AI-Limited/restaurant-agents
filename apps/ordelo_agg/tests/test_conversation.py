@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from ordelo_wa_agent import messages
-from ordelo_wa_agent.graph import RunContext, display_name
+from ordelo_wa_agent.graph import RunContext
 from ordelo_wa_agent.progress import STOP_ALL
 
 from test_app import PHONE, FakeConfigDb, FakeModel, build, call, deliver, runner
@@ -399,7 +399,7 @@ async def test_normal_close_notifies_only_customer_threads(had_customer_turn, se
     ("l0rna", "l0rna"), ("Sam 2", "Sam 2"), ("Ali 07700900123", None), ("Room 101", None), ("www.x", None), ("", None),
 ])
 def test_display_name_allows_digits_but_not_phone_like_runs(raw, usable):
-    assert display_name(raw) == usable
+    assert messages.display_name(raw) == usable
 
 
 def test_run_context_repr_masks_customer_identifiers():

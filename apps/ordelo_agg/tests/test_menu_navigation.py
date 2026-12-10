@@ -1,6 +1,8 @@
 """Exercise Meta webhook parsing, named destinations, timed choices and scoped order follow-ups offline."""
 
 import hashlib
+import hmac
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,8 +15,9 @@ from ordelo_wa_agent import messages
 from ordelo_wa_agent.discovery import CatalogueTown
 from ordelo_wa_agent.graph import button_payload
 from ordelo_wa_agent.progress import NO_ACCESS
+from ordelo_wa_agent.settings import HOLD_ENV
 
-from test_app import BASE, PHONE, FakeModel, build, call, runner
+from test_app import BASE, PHONE, FakeConfigDb, FakeModel, build, call, runner
 from test_conversation import ORDER, OTHER, ClaimDb, event, state
 
 NOW = datetime(2026, 12, 8, 0, 42, tzinfo=UTC)
@@ -35,7 +38,7 @@ def peer(monkeypatch):
 
     monkeypatch.setattr(GraphAPIAsync, "send_message", outbound)
 
-    def make(*replies, db=None, discovery=None):
+    def make(*replies, db=None, discovery=None, hold="off"):
         db = db or ClaimDb()
         clock_reads = []
         instant = [NOW]
@@ -46,7 +49,8 @@ def peer(monkeypatch):
 
         model = FakeModel(*replies)
         app, wa = build(db=db, model=model, discovery=discovery, clock=clock,
-                        wa_factory=lambda settings, app: settings.waba.create_async_client(server=app))
+                        wa_factory=lambda settings, app: settings.waba.create_async_client(server=app),
+                        **{HOLD_ENV: hold})
         return SimpleNamespace(
             app=app, wa=wa, sends=sends, model=model, now=instant, clock_reads=clock_reads, db=db,
         )
@@ -54,7 +58,8 @@ def peer(monkeypatch):
     return make
 
 
-async def post(peer, mid, kind="text", *, body="Hi", ref=None, sender=PHONE, inbox="1001"):
+async def post(peer, mid, kind="text", *, body="Hi", ref=None, sender=PHONE, inbox="1001",
+               name="Test Customer", signed=False):
     message = {"from": sender, "id": mid, "timestamp": str(int(peer.now[0].timestamp())), "type": kind}
     if kind == "text":
         message["text"] = {"body": body}
@@ -65,12 +70,15 @@ async def post(peer, mid, kind="text", *, body="Hi", ref=None, sender=PHONE, inb
     if ref:
         message["context"] = {"from": inbox, "id": ref}
     value = {"metadata": {"display_phone_number": "441111111111", "phone_number_id": inbox},
-             "contacts": [{"wa_id": sender, "profile": {"name": "Test Customer"}}], "messages": [message]}
+             "contacts": [{"wa_id": sender, "profile": {"name": name}}], "messages": [message]}
     payload = {"object": "whatsapp_business_account", "entry": [
         {"id": "test-account", "changes": [{"field": "messages", "value": value}]},
     ]}
+    content = json.dumps(payload).encode()
+    signature = hmac.new(b"secret", content, "sha256").hexdigest() if signed else "test"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=peer.app), base_url="http://test") as client:
-        response = await client.post(peer.wa._webhook_endpoint, json=payload, headers={"X-Hub-Signature-256": "sha256=test"})
+        response = await client.post(peer.wa._webhook_endpoint, content=content,
+                                     headers={"X-Hub-Signature-256": f"sha256={signature}"})
     assert response.status_code == 200
 
 
@@ -84,6 +92,49 @@ async def tap(peer, mid, card, title, **kwargs):
 
 def card_url(message):
     return message.body["action"]["parameters"]["url"]
+
+
+async def test_public_message_returns_the_launch_cta_through_the_meta_webhook(peer):
+    p = peer(hold="on")
+    await post(p, "launch-hello", signed=True)
+
+    welcome, = p.sends
+    assert welcome.body["type"] == "cta_url"
+    assert welcome.body["action"]["parameters"]["display_text"] == "Open menu"
+    assert card_url(welcome) == f"{BASE}/town/orpington?via=wa"
+    assert welcome.body["body"]["text"] == messages.HOLD_WELCOME.format(name="Test Customer")
+    assert welcome.body["body"]["text"].startswith("Hi Test Customer, and welcome to Ordelo!")
+    assert await runner(p.app).threads.current(PHONE) is None
+    assert not p.model.inputs
+    assert p.db.hold_records == [{"p_campaign_key": "pre-launch-interactions", "p_sender_phone": PHONE,
+                                  "p_wa_name": "Test Customer"}]
+
+
+async def test_hold_records_signed_messages_even_when_reply_is_rate_limited(peer):
+    p = peer(hold="on")
+    await post(p, "forged")
+    await post(p, "callback", "interactive", body="check-status", ref=p.sends[0].id,
+               sender="447700900876", signed=True)
+    await post(p, "wrong-inbox", signed=True, inbox="1002")
+    assert not hasattr(p.db, "hold_records")
+    assert len(p.sends) == 2  # unsigned message and signed button still get the card
+
+    await post(p, "first", signed=True, name="Call +447700900123")
+    await post(p, "first", signed=True, name="Call +447700900123")
+    await post(p, "second", signed=True, name="  Priya  ")
+    assert [record["p_wa_name"] for record in p.db.hold_records] == [None, "Priya"]
+    assert len(p.sends) == 2  # the signed messages inside the cooldown are recorded without extra cards
+
+
+async def test_hold_still_sends_when_recording_fails(peer):
+    class FailingRecorderDb(FakeConfigDb):
+        def rpc(self, name, args):
+            assert name == "ordelo_wa_hold_interaction_record"
+            raise TimeoutError
+
+    p = peer(hold="on", db=FailingRecorderDb())
+    await post(p, "rpc-error", signed=True)
+    assert card_url(p.sends[0]) == f"{BASE}/town/orpington?via=wa"
 
 
 @pytest.mark.parametrize("browse", [True, False])

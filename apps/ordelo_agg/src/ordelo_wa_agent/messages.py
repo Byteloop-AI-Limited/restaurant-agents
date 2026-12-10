@@ -1,4 +1,7 @@
-"""Fixed customer copy for the peer conversation."""
+"""Customer copy and safe display names for the Ordelo WhatsApp peer."""
+
+import re
+import unicodedata
 
 ENTRY_UNAVAILABLE = "We can't open the menu right now. Please try again later."
 UPDATES_NOTE = "\nOrder updates are available at checkout. Reply STOP to opt out."
@@ -21,3 +24,30 @@ TOKEN_LIMITED = "Too many codes were requested for this number. Please try again
 # Same copy as the SFCS retained-order refusal (restaurant_agent_runtime.rest_agent.specialist_lifecycle).
 ORDER_IN_PROGRESS = ("Of course — we just need to complete your current {mode} order first. "
                      "Once it’s finished, I’ll be happy to help with that.")
+
+_NAME_BLOCKED = re.compile(r"\d{3,}|https?:|www\.|@|[<>{}\[\]*_~`|\\]", re.I)  # phone-like digit runs only
+
+
+def display_name(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    name = " ".join("".join(ch for ch in raw if unicodedata.category(ch)[0] != "C").split())
+    if not name or len(name) > 40 or _NAME_BLOCKED.search(name) or not any(ch.isalpha() for ch in name):
+        return None
+    return name
+
+
+# Update this copy before using the public hold for a different event.
+_HOLD_INTRO = (
+    "Hi {name}, and welcome to Ordelo!\n\n"
+    "I'm Ordelo's AI ordering assistant. From *16 December*, when Ordelo launches, "
+    "I'll be right here to help you order from your favourite local restaurants."
+)
+_HOLD_SIGNOFF = "We can't wait to welcome you on launch day."
+HOLD_WELCOME = (
+    f"{_HOLD_INTRO}\n\n"
+    "Until then, please have a look around. Tap *Open menu* to browse restaurants in Orpington "
+    "and see how much you could save by ordering direct.\n\n"
+    f"{_HOLD_SIGNOFF}"
+)
+HOLD_NO_LINK = f"{_HOLD_INTRO}\n\n{_HOLD_SIGNOFF}"

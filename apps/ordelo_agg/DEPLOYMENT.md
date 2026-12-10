@@ -28,6 +28,59 @@ This runs `fly deploy . --config apps/ordelo_agg/fly.toml --build-arg APP_PACKAG
 Point the Ordelo number's webhook at this app by hand, for this number only. Check `GET /healthz` and
 `GET /identity` (`{"app":"ORDELO_WA","waba_namespace":"ordelo_wa"}`).
 
+## WhatsApp public hold
+
+Set `ORDELO_WA_HOLD` in the Ordelo WhatsApp peer's process environment.
+The app reads it at startup. The only values are `on` and `off`. Unset defaults
+to `off`. The peer's [Fly manifest](fly.toml) sets it to `on` for pre-launch.
+
+| Value | Behavior |
+| --- | --- |
+| `on` | Overwatch numbers in `ordelo_config.overwatch_list` can use the assistant. Public senders receive the hold card, once per ten minutes per app process. |
+| `off` | Public senders reach the ordinary conversation handlers. |
+
+The pre-launch card greets the sender by their WhatsApp display name when available,
+announces 16 December and links to `/town/orpington?via=wa`.
+During an authorized pre-launch canary, send a greeting from a public number, open
+the Orpington menu and confirm that an Overwatch number reaches the assistant.
+
+To open the bot on launch day, change `ORDELO_WA_HOLD` to `"off"` in `fly.toml`
+and apply the peer deployment command above. The setting takes effect when the
+peer starts with the new environment. Send a greeting from a public number and
+confirm it reaches the assistant.
+
+Keep the hold handlers and tests for reuse. Before turning it back on for
+maintenance or another event, replace `HOLD_WELCOME` and `HOLD_NO_LINK` in
+[messages.py](src/ordelo_wa_agent/messages.py) with current copy. If the
+destination changes, update `HOLD_TOWN` in [hold.py](src/ordelo_wa_agent/hold.py)
+and verify the CTA in the webhook test.
+
+Apply [the hold interaction SQL](../../../OrdeloAgent/ordelo_datamodels/ordering/ordelo_wa_hold_interaction.sql)
+before deploying a peer that records senders. The recorder verifies the Meta
+signature with the Ordelo peer's existing app secret. The welcome card can
+still be sent on requests that the existing PyWA routing accepts. The log
+outcome `hold capture result=unverified_webhook` means no sender was saved.
+
+Run this read-only report as the database owner. It counts one row per public
+WhatsApp number that sent a message after capture started. `wa_name` holds
+the first usable WhatsApp display name when available. The capture excludes
+Overwatch, callback taps and menu visits. Turning hold off preserves the report.
+
+```sql
+SELECT count(*) AS unique_whatsapp_numbers
+FROM public.ordelo_wa_hold_interaction
+WHERE campaign_key = 'pre-launch-interactions';
+```
+
+For an unmeasured maintenance hold, set `HOLD_CAMPAIGN = None` in [hold.py](src/ordelo_wa_agent/hold.py).
+Use a fresh campaign key for another measured hold. Restrict access to
+individual numbers and names and agree retention with the database owner.
+
+The app and WhatsApp webhook must stay reachable to send the card. Hold mode
+intercepts public inbound messages and card taps, including STOP and Check
+status. Outbound order-event wakes and storefront ordering run independently.
+See [ADR-0032](../../docs/adr/0032-ordelo-wa-prelaunch-guard.md).
+
 ## Database access
 
 Since the conversation release the peer also opens a direct Postgres pool (`sbase_ordelo_db_uri`, the same `PgSetting` as the REST client) for its conversation threads and LangGraph checkpoints. The Fly app must be able to reach that DSN. Without it no conversation runs: the graph cannot allocate a thread or checkpoint, nothing is sent and each turn logs `customer turn failed`. Apply `OrdeloAgent ordelo_datamodels/agent_threads/ordelo_wa_threads.sql` and `thread_management/thread_recipient_width.sql` before deploying this image.
@@ -44,7 +97,7 @@ scripts/run-agent.sh --app ordelo_agg   # port 3101; use another port if a resta
 The instructions below apply only to a verified ADR-0029 (graph) deployment and matching SQL, grants and callers. The [dated operations runbook](../../../OrdeloAgent/docs/ordelo-wa-operations.md#3-stop-sends) uses the old `ordelo_wa_stop`, which stops order updates only.
 
 Point the Ordelo number's webhook away from this app. Roll back with `fly deploy` of the previous image.
-There is no config switch (owner, 7 December 2026). For an immediate pause without a deploy, use the emergency
+Outbound sends have no config switch (owner, 7 December 2026). For an immediate pause without a deploy, use the emergency
 RPC revoke in OrdeloAgent `docs/ordelo-wa-operations.md` §3 before rolling back the peer.
 The storefront and tracking page continue serving existing orders. Keep the additive SQL and attributed Sales
 readers in place for committed orders.
@@ -96,13 +149,13 @@ Membership work is limited to the provider-neutral schema, verified-principal an
 ## Conversation graph (7 December 2026, ADR-0029)
 
 The peer follows the SFCS agent pattern. The webhook handler (`inbound.py`) only validates the inbox, sender and
-message id, dedupes, and passes the message and WhatsApp display name into the graph (`graph.py`, run by
+message id, dedupes, and passes updates admitted to the conversation and their WhatsApp display names into the graph (`graph.py`, run by
 `runner.py` on `ordelo_wa_thread_for_turn` threads with `AsyncPostgresSaver`). Every message, STOP included, is
 recorded in the thread. A new thread is seeded with `Call tool send_welcome_message`; the model sends one welcome
 card ("Hi, <name>! Welcome to Ordelo.", the answer to the first message, Open menu). There is no deterministic welcome
 fallback. Replies go through action tools (menu link, up to 3 buttons, list, Yes/No); facts come from lookup tools
-(towns, restaurants, menu search, hours, eligibility, order status). STOP always gets a Yes/No card, also during a
-model outage; only Yes runs the opt-out. ORDELO-INV/ME tokens go straight to their tool out of band.
+(towns, restaurants, menu search, hours, eligibility, order status). In the conversation flow, STOP gets a
+Yes/No card even during a model outage. Only Yes runs the opt-out. ORDELO-INV/ME tokens go straight to their tool out of band.
 
 Order events update the linked order's checkpoint without a model call. The claim resolves the subscription
 destination to the current ORDELO_WA thread and starts one if needed. Order-started threads begin with order

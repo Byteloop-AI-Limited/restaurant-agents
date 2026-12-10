@@ -1,4 +1,4 @@
-"""Validate and deduplicate Meta updates before passing them to the peer graph."""
+"""Validate and deduplicate Meta updates before a hold reply or a peer graph turn."""
 
 import re
 from collections import OrderedDict
@@ -14,8 +14,10 @@ ORDER_NUMBER = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[0-9]{2}")
 
 
 class InboundHandler:
-    def __init__(self, settings, wa_client, runner):
+    def __init__(self, settings, wa_client, runner, hold=None, hold_interactions=None):
         self._wa, self._settings, self._runner = wa_client, settings, runner
+        self.hold = hold
+        self._hold_interactions = hold_interactions
         self._seen: OrderedDict[str, None] = OrderedDict()
 
     def _validate(self, client, event):
@@ -33,6 +35,20 @@ class InboundHandler:
         if len(self._seen) > 5000:
             self._seen.popitem(last=False)
         return sender, message_id, getattr(user, "name", None)
+
+    async def held_message(self, client, event):
+        await self._held(client, event, record=True)
+
+    async def held(self, client, event):
+        await self._held(client, event, record=False)
+
+    async def _held(self, client, event, *, record):
+        identity = self._validate(client, event)
+        if identity and self.hold is not None:
+            sender, _, wa_name = identity
+            if record and self._hold_interactions is not None:
+                await self._hold_interactions.record(sender, wa_name)
+            await self.hold.send(sender, wa_name)
 
     async def __call__(self, client, message):
         identity = self._validate(client, message)

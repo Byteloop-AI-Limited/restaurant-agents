@@ -15,7 +15,7 @@
       WhatsApp drops the quote bubble on a URL card, and Track order lives on the receipt (Q6).
   Functions/Classes
     . LinkedOrder, AgentState, RunContext, ConversationActions
-    . display_name, order_record, retain_orders, in_progress, open_order, tracked_order, button_payload
+    . order_record, retain_orders, in_progress, open_order, tracked_order, button_payload
     . customer_input, build_graph, _tools
   Key Functions:
     . build_graph - nodes model, tools, redeem, callback, validate_menu, send_menu, status_button,
@@ -30,7 +30,6 @@ import json
 import re
 import secrets
 import time
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, TypedDict
@@ -69,7 +68,6 @@ NO_RESPONSE = "/DoNotRespond"
 MODEL_TIMEOUT = 20  # seconds; bounds every model call, so the order-event fallback (Q1) fires promptly
 WELCOME_SEED = "ordelo-welcome-seed"
 TERMINAL = {"delivered", "collected", "cancelled"}
-_NAME_BLOCKED = re.compile(r"\d{3,}|https?:|www\.|@|[<>{}\[\]*_~`|\\]", re.I)  # phone-like digit runs only
 STOP_REQUEST = re.compile(
     r"\b(?:unsubscribe|(?:stop|cancel|turn off|disable)\s+(?:my\s+|the\s+|order\s+)?updates|"
     r"(?:stop|don't|do not|no more)\b.{0,45}\b(?:messag\w*|notifications?|marketing|updates))\b", re.I,
@@ -180,15 +178,6 @@ class RunContext:
 # Typed so LangChain's tool-input validation knows the context type: an untyped ToolRuntime declares context as None,
 # and pydantic then warns with the whole RunContext (including the sender) in the message on every tool call.
 Rt = ToolRuntime[RunContext, Any]
-
-
-def display_name(raw: object) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    name = " ".join("".join(ch for ch in raw if unicodedata.category(ch)[0] != "C").split())
-    if not name or len(name) > 40 or _NAME_BLOCKED.search(name) or not any(ch.isalpha() for ch in name):
-        return None
-    return name
 
 
 def order_record(order_number: str, milestone: dict, version: int = 0,
@@ -474,7 +463,7 @@ def _tools(actions: ConversationActions) -> list:
                                    open_menu: bool = False) -> Command:
         """Welcome the customer, optionally answering a real opening question. Set open_menu for a menu request.
         Provide town only for an explicitly requested shopping location."""
-        name = display_name(runtime.state.get("wa_name"))
+        name = messages.display_name(runtime.state.get("wa_name"))
         greeting = messages.GREETING_NAMED.format(name=name) if name else messages.GREETING
         body = f"{greeting}\n{messages.WELCOME_UPDATES}"
         content = next((msg.content for msg in reversed(runtime.state["messages"]) if isinstance(msg, HumanMessage)), "")

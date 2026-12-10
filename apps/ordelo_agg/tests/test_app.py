@@ -32,6 +32,9 @@ class FakeConfigDb:
         self.reads = []
 
     def rpc(self, name, args):
+        if name == "ordelo_wa_hold_interaction_record":
+            self.hold_records = getattr(self, "hold_records", []) + [args]
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data={"result": "recorded"}))
         if name == "ordelo_wa_receipt_claim":
             return SimpleNamespace(execute=lambda: SimpleNamespace(data={"result": "not_paid"}))
         if name == "ordelo_wa_entry_create":  # chat-started updates; off unless a test turns it on

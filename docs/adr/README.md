@@ -46,6 +46,7 @@ decision; add a new ADR that supersedes it.
 | [0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md) | Accepted | Ordelo peer conversation follows the SFCS agent pattern (amends 0026; supersedes parts of 0027 and 0028) |
 | [0030](0030-ordelo-one-order-in-progress-per-chat.md) | Accepted | A shopping link cannot start an order while its chat has one in progress |
 | [0031](0031-ordelo-claimed-link-proves-chat-for-saved-details.md) | Accepted | A claimed shopping link proves the chat for saved details (retires profile_return) |
+| [0032](0032-ordelo-wa-prelaunch-guard.md) | Accepted | Hold public Ordelo WhatsApp conversations |
 
 ## Creating an ADR
 

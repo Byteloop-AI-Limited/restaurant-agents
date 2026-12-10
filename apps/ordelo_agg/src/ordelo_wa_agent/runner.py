@@ -16,9 +16,10 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from restaurant_agent_runtime.rest_agent.agent_runner import _repair_malformed_tool_call_tail
 
 from ordelo_wa_agent.graph import (
-    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, display_name, in_progress, open_order,
+    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, in_progress, open_order,
 )
 from ordelo_wa_agent.menu_navigation import MENU_TITLES, MenuCallback
+from ordelo_wa_agent.messages import display_name
 from ordelo_wa_agent.send import ThreadedSender
 from ordelo_wa_agent.operator_commands import DEBUG, RESET, RESET_DONE, RESET_REFUSED, debug_text
 

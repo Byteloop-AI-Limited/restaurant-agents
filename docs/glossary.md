@@ -387,6 +387,13 @@ lifecycle. Regular customers cannot use it to abandon an in-progress order.
 
 ## W
 
+### WhatsApp public hold
+
+The Ordelo WhatsApp peer's optional inbound mode for pausing public access
+to the assistant. Overwatch numbers can still reach the assistant. Other
+senders receive a hold card. The pre-launch card links to Orpington. See [ADR-0032](adr/0032-ordelo-wa-prelaunch-guard.md).
+
+
 ### WABA Namespace
 
 The application-owned key selecting one complete WhatsApp Business Account
