@@ -48,7 +48,8 @@ PHONE = re.compile(r"[1-9][0-9]{6,14}")
 TOWN_SLUG = re.compile(r"[a-z0-9-]+")
 
 _LABELS = {
-    "awaiting_payment": "Payment is still pending.",
+    "pending": "Payment is still pending.",
+    "not_completed": "The payment wasn’t completed, so you haven’t been charged.",
     "waiting_for_restaurant": "Waiting for the restaurant to accept your order.",
     "accepted": "The restaurant has accepted your order. We're assigning a rider and will keep you updated.",
     "preparing": "The restaurant is preparing your food.",
@@ -76,6 +77,16 @@ _REASONS = {
     "restaurant_declined": "The restaurant couldn’t accept your order, so it was cancelled.",
     "not_answered": "The restaurant didn’t confirm your order in time, so it was cancelled.",
     "cancelled_by_restaurant": "The restaurant cancelled your order.",
+}
+PAYMENT_STATE_WORDS = {
+    "pending": "Payment is still pending.",
+    "not_completed": "The payment wasn’t completed, so you haven’t been charged.",
+    "authorised": "A hold is placed on your card; you are charged when the order is picked up or collected.",
+    "captured": "Your payment has been taken.",
+    "release_pending": "We’re releasing your payment hold.",
+    "released": "Your payment hold has been released.",
+    "refund_pending": "We’re arranging your refund.",
+    "refunded": "Your payment has been refunded.",
 }
 _PAYMENT = {
     "released": "Your payment hold has been released.",
@@ -171,14 +182,31 @@ def render_details(details: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
-def restaurant_contact(details: Any) -> dict[str, str] | None:
-    """The restaurant's phone for the model, only from unlocked order details; never invented or guessed."""
-    if not isinstance(details, dict) or not isinstance(details.get("phone"), str):
-        return None
-    phone = details["phone"].strip()
-    if len(phone) > 20 or not re.fullmatch(r"\+?[\d ()-]+", phone) or sum(c.isdigit() for c in phone) < 7:
-        return None
-    return {"restaurant": str(details.get("restaurant") or "")[:60], "phone": phone}
+def restaurant_contact(details: Any, public_phone: Any = None) -> dict[str, str] | None:
+    """The restaurant's phone for the model: unlocked order details first, else restaurant_master.public_phone
+    (ordelo_wa_status restaurant_phone); never guessed."""
+    for phone, name in ((details.get("phone"), details.get("restaurant")) if isinstance(details, dict) else (None, None),
+                        (public_phone, None)):
+        if isinstance(phone, str):
+            phone = phone.strip()
+            if len(phone) <= 20 and re.fullmatch(r"\+?[\d ()-]+", phone) and sum(c.isdigit() for c in phone) >= 7:
+                return {"restaurant": str(name or "")[:60], "phone": phone}
+    return None
+
+
+AUTHORISED_AFTER_HANDOVER = ("The hold on your card covers this order and the final charge is being processed; "
+                             "you won’t be charged twice.")
+
+
+def payment_wording(payment: str, state: Any) -> str:
+    """Wording for the payment state; an authorised hold after pickup, delivery or collection never says "charged at pickup"."""
+    if payment == "authorised" and state in ("on_its_way", "delivered", "collected"):
+        return AUTHORISED_AFTER_HANDOVER
+    return PAYMENT_STATE_WORDS[payment]
+
+
+def mode_is_delivery(collection: Any) -> bool:
+    return collection is False
 
 
 def _wall(state: dict[str, Any]) -> str | None:
@@ -217,7 +245,8 @@ class Progress:
                 has_pickup_timestamp = isinstance(raw_timing, dict) and raw_timing.get("pickup_at") is not None
                 # A dated pickup instant wins over the milestone's wall-clock time; an invalid one shows no time.
                 reply = label(row, pickup=timing.get("pickup_at") if has_pickup_timestamp else _wall(row))
-                contact = restaurant_contact(row.get("details"))
+                contact = restaurant_contact(row.get("details"), row.get("restaurant_phone"))
+                payment = row.get("payment_state")
                 orders.append({
                     "order_number": row["order_number"],
                     "progress": f"{row['order_number']} · {reply}",
@@ -225,6 +254,11 @@ class Progress:
                     "state": row.get("state") if row.get("state") in _LABELS else None,
                     "mode": ("collection" if collection else "delivery") if isinstance(collection, bool) else None,
                     "timing": timing,
+                    **({"payment": {"state": payment, "wording": payment_wording(payment, row.get("state"))}}
+                       if payment in PAYMENT_STATE_WORDS else {}),
+                    **({"rider_pickup": "unknown"} if mode_is_delivery(collection) and "rider_picked_up_at" not in timing
+                       and row.get("state") == "on_its_way"
+                       else {}),
                     **({"restaurant_contact": contact} if contact else {}),
                 })
             return {"orders": orders}

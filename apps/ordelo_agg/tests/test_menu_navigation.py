@@ -287,7 +287,7 @@ async def test_bound_status_button_and_followup_use_fresh_authorized_order(peer)
     assert (await state(p.app))["selected_order"] == ORDER
     await post(p, "follow-up", body="How long?")
     assert '"elapsed_since_placement_minutes": 4' in str([msg.content for msg in p.model.inputs[-1]])
-    assert [args["p_order_number"] for name, args in p.db.requests if name == "ordelo_wa_status"] == [ORDER, ORDER]
+    assert [args["p_order_number"] for name, args in p.db.requests if name == "ordelo_wa_status"] == [ORDER, ORDER, ORDER]  # + fresh facts
     assert p.clock_reads == [NOW, NOW]
     await post(p, "legacy", "interactive", body=button_payload("/OrdeloOption", label="Check status"), ref=card.id)
     assert ORDER in p.sends[-1].body["body"]["text"] and COLLECTION in p.sends[-1].body["body"]["text"]

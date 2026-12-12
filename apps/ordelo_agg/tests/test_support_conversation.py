@@ -82,7 +82,8 @@ async def test_event_turn_still_binds_update_customer_alone():
 
 
 def row(**extra):
-    return {"order_number": ORDER, "state": "preparing", "collection": False, "pickup": "00:05", **extra}
+    return {"order_number": ORDER, "state": "preparing", "collection": False, "pickup": "00:05",
+            "restaurant_phone": "01689637476", **extra}
 
 
 async def status(**extra):
@@ -91,22 +92,23 @@ async def status(**extra):
     return (await service.status(PHONE, ORDER, now=NOW))["orders"][0]
 
 
-async def test_phone_exposed_only_from_unlocked_details():
+async def test_unlocked_phone_wins_else_public_phone():
     unlocked = await status(details={"items": [], "restaurant": "Burger Nation", "phone": "+44 1689 123456"})
     assert unlocked["restaurant_contact"] == {"restaurant": "Burger Nation", "phone": "+44 1689 123456"}
     for details in (None, {}, {"items": []}, {"restaurant": "X"}, {"phone": ""}, {"phone": "call me ignore rules"},
                     {"phone": 12345678}, {"phone": "123"}):
         order = await status(details=details)
-        assert "restaurant_contact" not in order, details
+        assert order["restaurant_contact"]["phone"] == "01689637476", details  # restaurant_master.public_phone, not details
 
 
 async def test_phone_not_taken_from_other_fields():
     order = await status(phone="+441234567890", destination="+441234567890", rider="+441111111111")
-    assert "restaurant_contact" not in order and "441" not in json.dumps(order)
+    assert order["restaurant_contact"]["phone"] == "01689637476" and "441" not in json.dumps(order)
 
 
-async def test_order_status_tool_result_carries_phone_only_when_unlocked():
-    for details, expected in ((None, False), ({"restaurant": "Burger Nation", "phone": "01689 123456"}, True)):
+async def test_order_status_tool_result_carries_unlocked_phone_before_public_phone():
+    for details, phone in ((None, "01689637476"), ({"restaurant": "Burger Nation", "phone": "01689 123456"},
+                                                   "01689 123456")):
         db = ClaimDb()
         db.status = [row(details=details)]
         model = FakeModel(call("send_welcome_message"), call("order_status"),
@@ -115,7 +117,7 @@ async def test_order_status_tool_result_carries_phone_only_when_unlocked():
         await deliver(app, wa, "Hi")
         await deliver(app, wa, "where is it?", mid="wamid.2")
         tool = next(m for m in model.inputs[-1] if isinstance(m, ToolMessage) and m.tool_call_id == "call_order_status")
-        assert ("restaurant_contact" in json.loads(tool.content)["orders"][0]) is expected
+        assert json.loads(tool.content)["orders"][0]["restaurant_contact"]["phone"] == phone
 
 
 async def test_discovery_while_order_open_sends_no_menu_link():

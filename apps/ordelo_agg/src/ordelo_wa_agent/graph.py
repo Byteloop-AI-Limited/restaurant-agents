@@ -90,6 +90,14 @@ again. Quote calculated facts and use the latest state. Never ask the customer f
 or arithmetic. For delivery orders without an arrival estimate say only 'I don't have an arrival time yet.' Never
 mention riders or delivery for collection orders. For order progress use the returned reply wording; quote payment
 and elapsed-time facts only when the customer asks for them.
+Payment: when asked, use payment.wording. authorised means a hold is on the card and they are charged at pickup or
+collection; only captured means the payment has been taken. Never say captured because a rider is assigned.
+Delivery pickup: timing.rider_picked_up_at is an approximate pickup time: say "approximate pickup time", never
+exact. When a delivery is on its way and the customer asks where it is, include that approximate pickup time, taken
+only from timing.rider_picked_up_at in the latest order_status result: the scheduled pickup time in earlier messages
+is not when the rider picked it up; if rider_pickup is "unknown" say you don't know when it was picked up. When timing.long_since_pickup is true
+(30+ minutes since approximate pickup, not delivered) acknowledge the wait, give minutes_since_pickup and the
+restaurant_contact phone (or the Track order help route); never say anyone was told or escalated.
 For current ability to place a delivery or collection order use order_eligibility. For venue opening, use opening_hours.
 If order_status returns several authorized orders, ask which order using the returned references and available dates
 or modes. A correction such as "the collection" should reselect from the currently authorized orders. Use
@@ -635,6 +643,19 @@ def build_graph(actions: ConversationActions):
             extra += " This chat still needs its welcome."
         if context.event:
             extra += " This is an order event: call update_customer once, then end this turn."
+        elif not context.stale and not context.stop_scope and in_progress(state) and isinstance(
+                (state.get("messages") or [None])[-1], HumanMessage):
+            # The model often answers order questions from earlier chat text (an old scheduled pickup time) instead of
+            # calling order_status, so the first model step of a customer turn gets fresh facts. Read only: the
+            # selection is not changed; a failure just omits them.
+            try:
+                fresh = await actions.progress.status(context.sender, state.get("selected_order"), now=context.now)
+            except Exception as exc:
+                logger.warning("ordelo_wa: fresh order facts unavailable error_type={}", type(exc).__name__)
+                fresh = None
+            if isinstance(fresh, dict) and fresh.get("orders"):
+                extra += (" Fresh order facts for this turn (authoritative; earlier chat messages, including times, may be"
+                          f" out of date): {json.dumps(fresh, ensure_ascii=False)[:4000]}")
         # Checkpoints retain ordered messages, but only a bounded recent window is passed to the model.
         history = state.get("messages", [])[-40:]
         while history and isinstance(history[0], ToolMessage):
