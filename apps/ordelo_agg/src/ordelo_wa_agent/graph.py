@@ -61,6 +61,7 @@ from ordelo_wa_agent.menu_navigation import (
     matches_card,
 )
 from ordelo_wa_agent.menu_card import send_menu_card, send_url_card
+from ordelo_wa_agent.send import quote_for
 
 from ordelo_wa_agent.timing import resolve_london_time
 
@@ -222,6 +223,11 @@ def tracked_order(state: AgentState) -> str | None:
     return open_orders[0] if len(open_orders) == 1 else None
 
 
+def _quote(state: AgentState, order_number: str | None) -> dict:
+    quote = quote_for(state, order_number)
+    return {"reply_to_message_id": quote} if quote else {}
+
+
 def button_payload(action: str, **data: str) -> str:
     return CallbackButtonData(action=action, **data).model_dump_json()
 
@@ -256,7 +262,10 @@ class ConversationActions:
         reply is plain text quoting it, since WhatsApp shows no quote on a URL card and the receipt carries Track
         order (Q6); before it, Track order when the page is known, else Check status."""
         if in_progress(state) and state.get("reply_to_msg_id"):
-            await (context.wa_client or self.wa).send_message(to=context.sender, text=text)
+            # The quote is only for the order this reply concerns; with no single open order the reply is unquoted.
+            order = tracked_order(state) if state.get("linked_orders") else state.get("order_number")
+            await (context.wa_client or self.wa).send_message(
+                to=context.sender, text=text, **_quote(state, order))
             return {}
         if in_progress(state):
             url = (state.get("order_pages") or {}).get(tracked_order(state) or "")
@@ -562,10 +571,26 @@ def customer_input(text: str, *, pin=None) -> tuple[str, dict]:
     return recorded or ("[location pin]" if pin is not None else "[non-text WhatsApp message]"), fields
 
 
+# B4: the only tools that may run together in one model step. Everything else, including any tool added later, is
+# mutating (sends a message or changes state) and runs alone.
+READ_ONLY_TOOLS = frozenset({
+    "list_towns", "restaurants_in_town", "search_menu", "opening_hours", "order_eligibility", "order_status",
+})
+DEFERRED = "Not run: another tool ran in this step. Re-issue this call next step if it is still needed."
+
+
+def _previous_tool_batch(messages, last_ai: int) -> list:
+    """The ToolMessages answering the AI message before messages[last_ai] (empty when there is none)."""
+    batch = []
+    for msg in reversed(messages[:last_ai]):
+        if not isinstance(msg, ToolMessage):
+            break
+        batch.append(msg)
+    return batch
+
+
 def build_graph(actions: ConversationActions):
     tools = _tools(actions)
-    sends = {"send_welcome_message", "send_menu_link", "send_options", "confirm_stop",
-             "capture_marketing_consent", "terminate_conversation"}
     bound = actions.model.bind_tools(tools) if actions.model is not None else None
     event_tool = tool(update_customer)
 
@@ -626,10 +651,8 @@ def build_graph(actions: ConversationActions):
             if not calls:
                 calls = [{"name": "send_welcome_message", "args": {}, "id": f"welcome-{secrets.token_hex(6)}",
                           "type": "tool_call"}]
-        elif any(call["name"] not in sends for call in calls):
-            calls = [call for call in calls if call["name"] not in sends]
-            if any(call["name"] == "order_status" for call in calls):
-                calls = [next(call for call in calls if call["name"] == "order_status")]
+        elif any(call["name"] in READ_ONLY_TOOLS for call in calls):
+            pass  # every call stays in the message; the tools node runs the reads and defers the mutating calls
         else:
             welcomed = bool(state.get("welcomed"))
             calls = [call for call in calls if (call["name"] == "send_welcome_message") != welcomed][:1]
@@ -661,6 +684,10 @@ def build_graph(actions: ConversationActions):
         plain = True
         digest = hashlib.sha256(context.token.encode()).hexdigest() if context.token else None
         if digest and context.token_kind == "INV":
+            # B5: this turn redeems a (possibly different) order, so nothing sent from here on may quote the receipt
+            # of the order the chat tracked before; the new receipt is sent unquoted.
+            if hasattr(context.wa_client, "default_quote"):
+                context.wa_client.default_quote = None
             snapshot = await actions.progress.rpc(
                 "ordelo_wa_redeem_invitation", p_invite_hash=digest, p_sender=context.sender,
                 p_chat_thread_id=context.thread_id,
@@ -817,7 +844,8 @@ def build_graph(actions: ConversationActions):
             text = orders[0]["progress"]
             # A requested status reply: plain text quoting the receipt, else Track order when the page is known.
             if in_progress(state) and state.get("reply_to_msg_id"):
-                await (context.wa_client or actions.wa).send_message(to=context.sender, text=text)
+                await (context.wa_client or actions.wa).send_message(
+                    to=context.sender, text=text, **_quote(state, orders[0]["order_number"]))
                 return updates
             if url := (state.get("order_pages") or {}).get(orders[0]["order_number"]):
                 await actions.track_card(context, url, text)
@@ -868,8 +896,40 @@ def build_graph(actions: ConversationActions):
     def next_after_tools(state: AgentState, runtime: Runtime[RunContext]) -> str:
         if runtime.context.event:
             return END  # one event tool attempt, including provider failures
-        last = state["messages"][-1]
-        return END if isinstance(last, ToolMessage) and last.content == NO_RESPONSE else "model"
+        batch = []
+        for msg in reversed(state["messages"]):
+            if not isinstance(msg, ToolMessage):
+                break
+            batch.append(msg)
+        return END if any(msg.content == NO_RESPONSE for msg in batch) else "model"
+
+    async def run_tool_call(request, execute):
+        """B4: reads run; at most one mutating tool runs per model step, and only when no read shares the step.
+        Every other call is answered with a ToolMessage so the model re-issues it next step."""
+        messages = request.state["messages"]
+        last_ai = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage)), None)
+        calls = messages[last_ai].tool_calls if last_ai is not None else []
+        # A mutating call deferred in the previous step now runs first (reads in this step wait), so a model that keeps
+        # pairing a read with a send cannot loop until the recursion limit.
+        retry = last_ai is not None and any(
+            isinstance(msg, ToolMessage) and msg.content == DEFERRED
+            for msg in _previous_tool_batch(messages, last_ai))
+        call = request.tool_call
+        name = call["name"]
+        mutating = [c for c in calls if c["name"] not in READ_ONLY_TOOLS]
+        if name in READ_ONLY_TOOLS:
+            # order_status writes graph state, so only the first one per step runs.
+            first = next(c for c in calls if c["name"] == name) if name == "order_status" else call
+            defer = first["id"] != call["id"] or (retry and bool(mutating))
+        else:
+            first = mutating[0]
+            defer = first["id"] != call["id"] or (
+                not retry and any(c["name"] in READ_ONLY_TOOLS for c in calls))
+        if defer:
+            return ToolMessage(
+                content=DEFERRED, tool_call_id=call["id"], name=name,
+            )
+        return await execute(request)
 
     def next_after_menu_validation(_state: AgentState, runtime: Runtime[RunContext]) -> str:
         return "send_menu" if runtime.context.menu_intent else END
@@ -880,7 +940,8 @@ def build_graph(actions: ConversationActions):
     graph = StateGraph(AgentState, context_schema=RunContext)
     graph.add_node("record", lambda _state: {})
     graph.add_node("model", model)
-    graph.add_node("tools", ToolNode([*tools, event_tool], handle_tool_errors="That didn't work. Apologise briefly and offer Check status."))
+    graph.add_node("tools", ToolNode([*tools, event_tool], awrap_tool_call=run_tool_call,
+                                     handle_tool_errors="That didn't work. Apologise briefly and offer Check status."))
     graph.add_node("redeem", redeem)
     graph.add_node("callback", choice)
     graph.add_node("validate_menu", validate_menu)

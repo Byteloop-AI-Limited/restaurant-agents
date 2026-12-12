@@ -16,14 +16,15 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from restaurant_agent_runtime.rest_agent.agent_runner import _repair_malformed_tool_call_tail
 
 from ordelo_wa_agent.graph import (
-    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, in_progress, open_order,
+    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, in_progress, open_order, tracked_order,
 )
 from ordelo_wa_agent.menu_navigation import MENU_TITLES, MenuCallback
 from ordelo_wa_agent.messages import display_name
-from ordelo_wa_agent.send import ThreadedSender
+from ordelo_wa_agent.send import ThreadedSender, quote_for
 from ordelo_wa_agent.operator_commands import DEBUG, RESET, RESET_DONE, RESET_REFUSED, debug_text
 
 CONSENT_STALE_MSG = "Call tool `capture_marketing_consent`: this inactive chat is due for the marketing question."
+TURN_FAILED = "Sorry, something went wrong on our side. Please try again in a moment."
 THREAD_ID = re.compile(r"ORDELO_WA-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -124,6 +125,7 @@ class GraphRunner:
                             callback=None, callback_context=None, menu_callback: MenuCallback | None = None,
                             check_status: bool = False, check_order: str | None = None):
         now = self.services.clock().astimezone(UTC)
+        context = None
         try:
             async with self.locked(sender):
                 if callback or menu_callback or check_status or (pin is not None and callback_context):
@@ -143,14 +145,25 @@ class GraphRunner:
                     content = f"[{MENU_TITLES[menu_callback.action]} selected]"
                 elif check_status:
                     content = "[Check status selected]"
+                context = RunContext(
+                    sender, thread_id, now=now, callback=callback, callback_context=callback_context,
+                    menu_callback=menu_callback, check_status=check_status, check_order=check_order, **fields)
                 await self.run(
-                    RunContext(sender, thread_id, now=now, callback=callback, callback_context=callback_context,
-                               menu_callback=menu_callback, check_status=check_status, check_order=check_order, **fields),
+                    context,
                     message=HumanMessage(content=content, id=message_id), wa_name=display_name(wa_name),
                     state_update_dict=None if callback or menu_callback or check_status else {"consent_prompt_until": 0},
                 )
         except Exception as exc:
             logger.warning("ordelo_wa: customer turn failed error_type={}", type(exc).__name__)
+            # Send one honest fallback unless this turn already tried to send (an ambiguous attempt may have
+            # reached the customer). A failed fallback is logged and never raised.
+            # A STOP / opt-out turn stays silent on failure (the customer asked us to stop messaging).
+            if not getattr(getattr(context, "wa_client", None), "attempted", False) and not getattr(
+                    context, "stop_scope", False):
+                try:
+                    await self.services.wa.send_message(to=sender, text=TURN_FAILED)
+                except Exception as fallback_exc:
+                    logger.warning("ordelo_wa: fallback reply failed error_type={}", type(fallback_exc).__name__)
 
     async def operator_command(self, sender: str, name: str):
         """/reset or /debug: answered outside the graph, never recorded, never allocates a thread."""
@@ -211,7 +224,11 @@ class GraphRunner:
         updates = dict(state_update_dict or {})
         state = (await graph.aget_state(config)).values
         if context.wa_client is None:
-            context.wa_client = ThreadedSender(self.services.wa, {**state, **updates}, event=bool(context.event))
+            merged = {**state, **updates}
+            # B5: ordinary replies quote only the receipt of the one order this chat is tracking.
+            order = tracked_order(merged) if merged.get("linked_orders") else merged.get("order_number")
+            context.wa_client = ThreadedSender(self.services.wa, merged, event=bool(context.event),
+                                               default_quote=quote_for(merged, order))
         if wa_name is not None:
             updates["wa_name"] = wa_name
         if message is not None:

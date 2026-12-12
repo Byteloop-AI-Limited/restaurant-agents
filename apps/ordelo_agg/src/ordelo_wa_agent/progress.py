@@ -40,6 +40,7 @@ from urllib.parse import quote
 from loguru import logger
 
 from ordelo_wa_agent.menu_card import send_url_card
+from ordelo_wa_agent.send import quote_for
 from ordelo_wa_agent.timing import PICKUP_ESTIMATE_STATES, WALL_TIME, order_timing
 
 
@@ -296,7 +297,7 @@ class Progress:
                     history += f" Recorded events: {event_keys}."
                 if claim.get("thread_started"):
                     history = f"{_order_start(claim)}. {history}"
-                sender_adapter = ThreadedSender(self.wa, state, event=True)
+                sender_adapter = ThreadedSender(self.wa, state, event=True, quote=quote_for(state, order_number))
                 context = RunContext(sender, thread_id, wa_client=sender_adapter,
                                      event={"order_number": order_number, "version": version,
                                             "milestone": milestone} if claim["update_due"] else None)
