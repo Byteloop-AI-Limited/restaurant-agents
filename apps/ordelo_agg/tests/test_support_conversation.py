@@ -34,7 +34,7 @@ NEW_RULES = [
     "say what is still open",
     "Reply in the language of the customer's latest message unless they asked for\nanother",
     "Never mention riders or delivery for collection orders",
-    "Never say a human, the restaurant or\nsupport was told",
+    "Say only what the result says",
     "preparation cannot be\npromised to stop",
     "Track order, then its help section",
     "Never invent a number",
@@ -69,7 +69,7 @@ async def test_bound_tool_names_are_unchanged():
     model = FakeModel(call("send_welcome_message"))
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
-    assert list(model.tools) == OLD_TOOLS
+    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch"]
 
 
 async def test_event_turn_still_binds_update_customer_alone():

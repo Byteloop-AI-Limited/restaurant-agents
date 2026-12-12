@@ -113,7 +113,7 @@ async def test_status_contact_from_restaurant_phone_and_absent_without_it():
 def test_prompt_rules():
     assert "approximate pickup time" in PROMPT and "long_since_pickup" in PROMPT
     assert "Never say captured because a rider is assigned" in PROMPT
-    assert "never say anyone was told or escalated" in PROMPT
+    assert "escalate it as\nlate_delivery" in PROMPT
 
 
 def test_payment_wording_covers_sql_vocabulary_and_handover():
