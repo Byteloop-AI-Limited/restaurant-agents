@@ -192,8 +192,8 @@ async def test_terminal_order_releases_the_guard():
 
 
 def test_prompt_carries_the_style_and_in_progress_rules():
-    assert "While an order is open, never offer a menu or start another order" in PROMPT
-    for rule in ("one or two short sentences", "Never\nexplain why", "Never describe internals",
-                 "I don't have an arrival time yet.", "Never\nmention riders or delivery for collection orders"):
+    assert "While an order is open, never send a menu link or start, switch, copy or transfer an order" in PROMPT
+    for rule in ("warm, concise British English", "Never describe internals",
+                 "I don't have an arrival time yet.", "Never mention riders or delivery for collection orders"):
         assert rule in PROMPT, rule
     assert "Say when an arrival estimate is unavailable" not in PROMPT

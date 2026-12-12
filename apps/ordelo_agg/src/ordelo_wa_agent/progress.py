@@ -171,6 +171,16 @@ def render_details(details: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+def restaurant_contact(details: Any) -> dict[str, str] | None:
+    """The restaurant's phone for the model, only from unlocked order details; never invented or guessed."""
+    if not isinstance(details, dict) or not isinstance(details.get("phone"), str):
+        return None
+    phone = details["phone"].strip()
+    if len(phone) > 20 or not re.fullmatch(r"\+?[\d ()-]+", phone) or sum(c.isdigit() for c in phone) < 7:
+        return None
+    return {"restaurant": str(details.get("restaurant") or "")[:60], "phone": phone}
+
+
 def _wall(state: dict[str, Any]) -> str | None:
     pickup = state.get("pickup")
     return f"{pickup} UK time" if isinstance(pickup, str) and WALL_TIME.fullmatch(pickup) else None
@@ -207,6 +217,7 @@ class Progress:
                 has_pickup_timestamp = isinstance(raw_timing, dict) and raw_timing.get("pickup_at") is not None
                 # A dated pickup instant wins over the milestone's wall-clock time; an invalid one shows no time.
                 reply = label(row, pickup=timing.get("pickup_at") if has_pickup_timestamp else _wall(row))
+                contact = restaurant_contact(row.get("details"))
                 orders.append({
                     "order_number": row["order_number"],
                     "progress": f"{row['order_number']} · {reply}",
@@ -214,6 +225,7 @@ class Progress:
                     "state": row.get("state") if row.get("state") in _LABELS else None,
                     "mode": ("collection" if collection else "delivery") if isinstance(collection, bool) else None,
                     "timing": timing,
+                    **({"restaurant_contact": contact} if contact else {}),
                 })
             return {"orders": orders}
         return {"orders": [
