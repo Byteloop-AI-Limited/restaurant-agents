@@ -86,4 +86,22 @@ async def update_instructions(progress, sender: str, text: str | None, order_num
     result = data.get("result") if isinstance(data, dict) else None
     if result not in INSTRUCTION_RESULTS:
         return {"result": "error", "rider_assigned": False}
-    return {"result": result, "rider_assigned": result == "saved" and bool(data.get("rider_assigned"))}
+    out = {"result": result, "rider_assigned": result == "saved" and bool(data.get("rider_assigned"))}
+    if result == "not_delivery":
+        status = await _collection_status(progress, sender, order)
+        if status:
+            out["collection_status"] = status
+    return out
+
+
+async def _collection_status(progress, sender: str, order: str) -> str | None:
+    """The order's own progress sentence, so a collection order answer never invents a state (live 12 Dec: the model
+    said 'waiting for you to collect it' while the kitchen was still preparing). Best effort: None on any failure."""
+    try:
+        data = await progress.status(sender, order, now=datetime.now(ZoneInfo("UTC")))
+        orders = data.get("orders") if isinstance(data, dict) else None
+        reply = next((o.get("reply") for o in orders or [] if o.get("order_number") == order), None)
+        return reply if isinstance(reply, str) and reply else None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ordelo_wa: collection status for instructions failed error_type={}", type(exc).__name__)
+        return None

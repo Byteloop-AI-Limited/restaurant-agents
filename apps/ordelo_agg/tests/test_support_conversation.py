@@ -49,7 +49,7 @@ OLD_RULES = [
     "Do not offer to reorder or copy a basket.", "Never guess facts.",
     "For delivery orders without an arrival estimate say only 'I don't have an arrival time yet.'",
     "If order_status returns several authorized orders", "all_orders=true to reconsider",
-    "If the customer asks about a rider or delivery for a collection order, answer only with the collection status.",
+    "If the customer asks about a rider or delivery for a collection order, answer only with the collection status,",
 ]
 
 

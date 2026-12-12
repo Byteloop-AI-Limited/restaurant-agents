@@ -210,3 +210,33 @@ def test_prompt_keeps_earlier_instructions_when_adding():
     from ordelo_wa_agent.graph import PROMPT
     flat = " ".join(PROMPT.split())
     assert "Each call replaces the earlier instructions" in flat and "send both together" in flat
+
+
+def test_prompt_not_delivery_does_not_invent_progress():
+    """Live 12 Dec (STRK-JDEH-34): 'tell the rider to knock' on a collection order got 'is waiting for you to collect it'
+    before the kitchen had marked it ready."""
+    from ordelo_wa_agent.graph import PROMPT
+    flat = " ".join(PROMPT.split())
+    assert "never say it is ready or waiting unless those facts say so" in flat
+    assert 'Bad: "Your order is waiting for you to collect it. There is no rider for collection orders."' in flat
+
+
+async def test_not_delivery_carries_the_orders_own_collection_status():
+    calls = []
+
+    async def status(sender, order, *, now=None):
+        calls.append((sender, order))
+        return {"orders": [{"order_number": ORDER, "reply": "Your order will be ready to collect at 22:07."}]}
+
+    progress = SimpleNamespace(rpc=_fixed({"result": "not_delivery"}), status=status)
+    out = await update_instructions(progress, PHONE, "knock", None, linked={ORDER}, selected=None, tracked=ORDER)
+    assert out == {"result": "not_delivery", "rider_assigned": False,
+                   "collection_status": "Your order will be ready to collect at 22:07."}
+    assert calls == [(PHONE, ORDER)]
+
+    async def broken(*a, **k):
+        raise RuntimeError("down")
+
+    progress = SimpleNamespace(rpc=_fixed({"result": "not_delivery"}), status=broken)
+    assert await update_instructions(progress, PHONE, "knock", None, linked={ORDER}, selected=None,
+                                     tracked=ORDER) == {"result": "not_delivery", "rider_assigned": False}
