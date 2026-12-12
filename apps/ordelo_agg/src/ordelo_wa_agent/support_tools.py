@@ -3,7 +3,8 @@
     . The RPC ordelo_wa_support_raise records or claims the case and, when an alert is due, asks OrdeloAgent to send
       the Telegram message; this module never sends anything and never repeats a call.
   Functions/Classes
-    . Category, CATEGORIES, escalate
+    . Category, CATEGORIES, escalate, update_instructions (phase 4: rider_instruction_save, defined in OrdeloAgent
+      ordelo_datamodels/ordering/rider_instruction_update.sql)
   Key Functions:
     . escalate - resolve the order (linked to this chat only), call the RPC with the verified sender, map the result
       to {"result", "order_number", "category"} (plus raised_at HH:MM UK time for "recent"); any failure is "error"
@@ -58,3 +59,31 @@ async def escalate(progress, sender: str, category: str, summary: str | None, or
     if result == "recent" and (raised := _uk_time(data.get("raised_at"))):
         reply["raised_at"] = raised
     return {"result": result, **reply}
+
+
+INSTRUCTION_RESULTS = frozenset({"saved", "unclear", "too_late", "not_delivery", "no_access", "invalid"})
+INSTRUCTION_MAX = 300
+
+
+async def update_instructions(progress, sender: str, text: str | None, order_number: str | None, *,
+                              linked: set[str], selected: str | None, tracked: str | None) -> dict:
+    """Phase 4: save delivery instructions through rider_instruction_save. A requested order must be linked to this
+    chat (else no_access before any RPC); otherwise the selected, then the tracked order. Returns
+    {"result", "rider_assigned"}; any failure is "error"."""
+    requested = order_number.strip().upper() if order_number and order_number.strip() else None
+    order = (requested if requested in linked else None) if requested else (selected if selected in linked else tracked)
+    if order is None:
+        return {"result": "no_access", "rider_assigned": False}
+    clean = " ".join(text.split()) if isinstance(text, str) else ""
+    if not clean:
+        return {"result": "invalid", "rider_assigned": False}
+    clean = clean[:INSTRUCTION_MAX].strip()
+    try:
+        data = await progress.rpc("rider_instruction_save", p_sender=sender, p_order_number=order, p_text=clean)
+    except Exception as exc:
+        logger.warning("ordelo_wa: delivery instructions save failed error_type={}", type(exc).__name__)
+        return {"result": "error", "rider_assigned": False}
+    result = data.get("result") if isinstance(data, dict) else None
+    if result not in INSTRUCTION_RESULTS:
+        return {"result": "error", "rider_assigned": False}
+    return {"result": result, "rider_assigned": result == "saved" and bool(data.get("rider_assigned"))}

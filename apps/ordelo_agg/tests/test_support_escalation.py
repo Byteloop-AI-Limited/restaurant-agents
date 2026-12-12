@@ -155,7 +155,7 @@ async def test_bound_tools_are_the_previous_list_plus_escalation():
     model = FakeModel(call("send_welcome_message"))
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
-    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch"]
+    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions"]
 
 
 async def test_event_only_binding_is_unchanged():

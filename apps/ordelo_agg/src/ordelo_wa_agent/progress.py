@@ -22,6 +22,8 @@
     . update_due: an agent run with only update_customer bound (graph.py). No send attempted -> one fallback label()
       send, recorded. An attempted send that raised -> no fallback, ticket unconfirmed (ADR 0006, owner Q1).
     . Not due: persist_only record, the model does not run (Q7).
+    . Phase 4: a claim whose events include rider_instructions_acknowledged sends one fixed line quoting that order's
+      receipt (once per event_key, state.instruction_acks, even when the version guard then ends the ticket).
     . Terminal milestone: after the update, order_number/reply_to_msg_id are released when they name this order.
     . finish(accepted) is True when a send returned (or for a not-due record); it always runs in finally.
   Functions/Classes
@@ -115,6 +117,10 @@ PRIVATE_LINK_BUTTON = "Open order page"
 HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when your order arrives. "
             "Ordelo will never ask you for it.")
 HANDOVER_STATES = ("rider_assigned", "on_its_way")
+
+
+INSTRUCTIONS_ACKNOWLEDGED = "rider_instructions_acknowledged"
+INSTRUCTIONS_SEEN = "Your rider has seen your updated delivery instructions."
 
 
 def label(state: dict[str, Any], *, pickup: str | None = None) -> str:
@@ -299,6 +305,9 @@ class Progress:
                 order_number = claim["order_number"]
                 orders = dict(state.get("linked_orders") or {})
                 version = claim["version"]
+                if await self._instructions_seen(runner, claim, state, sender, thread_id):
+                    accepted = True
+                    state = await runner.snapshot(thread_id)
                 if version <= orders.get(order_number, {}).get("version", 0):
                     return False
                 milestone = claim["milestone"]
@@ -372,6 +381,35 @@ class Progress:
         finally:
             await self.rpc("ordelo_wa_order_event_finish", p_ticket=ticket, p_accepted=accepted)
         return handover
+
+    async def _instructions_seen(self, runner: Any, claim: dict, state: dict, sender: str, thread_id: str) -> bool:
+        """Phase 4: the rider acknowledged this order's updated delivery instructions. Sends ONE fixed line (no LLM)
+        quoting only this order's receipt, once per event_key (recorded in state, so a re-claim stays silent), and
+        records history. Returns True when the line was sent. A send failure is not recorded, so a retry may resend."""
+        from langchain_core.messages import SystemMessage
+        from ordelo_wa_agent.graph import RunContext
+        from ordelo_wa_agent.send import ThreadedSender
+
+        order_number = claim["order_number"]
+        done = list(state.get("instruction_acks") or [])
+        keys = [item.get("event_key") for item in claim.get("events") or []
+                if item.get("event_type") == INSTRUCTIONS_ACKNOWLEDGED
+                or str(item.get("event_key") or "").startswith(INSTRUCTIONS_ACKNOWLEDGED + ":")]
+        keys = [key or INSTRUCTIONS_ACKNOWLEDGED for key in keys]
+        fresh = [key for key in keys if f"{order_number}:{key}" not in done]
+        if not fresh:
+            return False
+        try:
+            await ThreadedSender(self.wa, state, quote=quote_for(state, order_number)).send_message(
+                to=sender, text=INSTRUCTIONS_SEEN)
+        except Exception as exc:
+            logger.warning("ordelo_wa: instruction acknowledgement send failed error_type={}", type(exc).__name__)
+            return False
+        done.extend(f"{order_number}:{key}" for key in fresh)
+        await runner.run(RunContext(sender, thread_id), persist_only=True,
+                         message=SystemMessage(content=f"Already sent to the customer: {INSTRUCTIONS_SEEN}"),
+                         state_update_dict={"instruction_acks": done[-50:]})
+        return True
 
     async def order_page_url(self, claim: dict) -> str | None:
         """The order-page URL on any claimed ticket once payment is complete (a state past awaiting_payment), so an
