@@ -694,6 +694,13 @@ READ_ONLY_TOOLS = frozenset({
     "list_towns", "restaurants_in_town", "search_menu", "opening_hours", "order_eligibility", "order_status",
 })
 DEFERRED = "Not run: another tool ran in this step. Re-issue this call next step if it is still needed."
+# Mutating tools that end the turn (they answer NO_RESPONSE). When a step holds one of these and another mutating
+# call, the other call runs first and the reply is deferred, so the reply always follows the action's real result
+# (branch review 12 Dec: send_options + update_delivery_instructions could send and end the turn unsaved).
+TURN_ENDING_TOOLS = frozenset({
+    "send_welcome_message", "send_menu_link", "send_options", "confirm_stop", "capture_marketing_consent",
+    "terminate_conversation",
+})
 
 
 def _previous_tool_batch(messages, last_ai: int) -> list:
@@ -785,7 +792,10 @@ def build_graph(actions: ConversationActions):
             pass  # every call stays in the message; the tools node runs the reads and defers the mutating calls
         else:
             welcomed = bool(state.get("welcomed"))
-            calls = [call for call in calls if (call["name"] == "send_welcome_message") != welcomed][:1]
+            kept = [call for call in calls if (call["name"] == "send_welcome_message") != welcomed]
+            # One call runs; an action (save, escalation) wins over a turn-ending reply, so the reply comes next step
+            # from the action's real result instead of ending the turn with the action dropped (branch review H1).
+            calls = [next((c for c in kept if c["name"] not in TURN_ENDING_TOOLS), kept[0])] if kept else []
             if not welcomed and not calls and not context.callback:
                 # A new chat's first reply is always the welcome; the model's text becomes its answer.
                 dropped = response.tool_calls[0]["args"].get("text", "") if response.tool_calls else ""
@@ -1052,7 +1062,7 @@ def build_graph(actions: ConversationActions):
             first = next(c for c in calls if c["name"] == name) if name == "order_status" else call
             defer = first["id"] != call["id"] or (retry and bool(mutating))
         else:
-            first = mutating[0]
+            first = next((c for c in mutating if c["name"] not in TURN_ENDING_TOOLS), mutating[0])
             defer = first["id"] != call["id"] or (
                 not retry and any(c["name"] in READ_ONLY_TOOLS for c in calls))
         if defer:

@@ -240,3 +240,17 @@ async def test_not_delivery_carries_the_orders_own_collection_status():
     progress = SimpleNamespace(rpc=_fixed({"result": "not_delivery"}), status=broken)
     assert await update_instructions(progress, PHONE, "knock", None, linked={ORDER}, selected=None,
                                      tracked=ORDER) == {"result": "not_delivery", "rider_assigned": False}
+
+
+async def test_reply_paired_with_a_save_waits_for_the_save():
+    """Branch review 12 Dec (H1): send_options + update_delivery_instructions in one step used to run the send first,
+    end the turn and never save. The save runs first; the reply is deferred and re-issued with the real result."""
+    from langchain_core.messages import AIMessage
+    both = AIMessage(content="", tool_calls=[
+        {"name": "send_options", "args": {"text": "Done!"}, "id": "reply_first"},
+        {"name": "update_delivery_instructions", "args": {"text": "knock"}, "id": "save_second"}])
+    c = await chat(both, call("send_options", text="I've updated your delivery instructions for your rider."))
+    await deliver(c.app, c.wa, "knock please")
+    assert c.db.saved == [{"p_sender": PHONE, "p_order_number": ORDER, "p_text": "knock"}], (
+        [r.get("text") for r in c.wa.sent], [(type(m).__name__, str(m.content)[:80]) for m in c.model.inputs[-1][-3:]], len(c.model.inputs))
+    assert [row["text"] for row in c.wa.sent] == ["I've updated your delivery instructions for your rider."]
