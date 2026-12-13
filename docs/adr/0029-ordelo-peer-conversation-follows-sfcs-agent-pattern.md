@@ -99,3 +99,14 @@ Status: **Proposed.** It becomes Accepted when phase P2 of OrdeloAgent `plans/or
 - Plan and work order: OrdeloAgent
   `plans/ordelo-wa-conversation/agent-and-threads.md` ("Owner decisions,
   7 December 2026: the SFCS pattern").
+
+**Amendment (12 December 2026), WhatsApp support release:** on open-order
+customer turns the peer tries to refresh scoped status before the first model
+call. Customer support actions use OrdeloAgent's service-role RPCs and take
+priority over turn-ending replies in the same mutating batch. A rider's
+acknowledgement uses a fixed send; order-event sends quote only the matching
+stored receipt rather than quoting on every send. An exception escaping the
+customer turn can trigger a retry message before any send attempt; this is
+not a deterministic welcome or a fallback for model errors handled inside the
+graph. See the [support guide](../ordelo_whatsapp_support.md). This amendment
+records checked-in behaviour, not live acceptance of the P2 proposal above.

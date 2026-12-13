@@ -1,6 +1,7 @@
 # Restaurant Agents
 
-UV workspace for the independently deployed SFCS and Burger Nation WhatsApp agents.
+UV workspace for the independently deployed SFCS, Burger Nation and ELAS
+WhatsApp agents and the Ordelo WhatsApp peer.
 
 Read [`CONSTITUTION.md`](CONSTITUTION.md) before changing the architecture.
 Use the [`docs/` index](docs/README.md) for the platform glossary, domain model,
@@ -20,6 +21,9 @@ The applications remain separate entrypoints:
 - `bnat_agent.main:app`
 - `elas_agent.main:app`
 - `ordelo_wa_agent.main:app` (Ordelo WhatsApp peer, not a restaurant; ADR-0026)
+
+The Ordelo peer supports linked orders, including [order progress, support
+escalation and delivery instructions](docs/ordelo_whatsapp_support.md).
 
 Deployment is manual and app-specific. From the workspace root, run
 `scripts/deploy-agent.sh --app {sfcs|bnat|elas|ordelo_agg}`; see each

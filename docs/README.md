@@ -39,6 +39,7 @@ guides are secondary views.
 - [Takeaway Agent](takeaway_whatsapp_agent.md)
 - [Prompt ownership and change rules](rules-to-update-prompt-files.md)
 - [Order management](order_management.md)
+- [Ordelo WhatsApp order support](ordelo_whatsapp_support.md)
 - [Payment system](payment_system.md)
 - [Address and maps](address_maps_service.md)
 - [Webhook endpoints](webhook_endpoints.md)

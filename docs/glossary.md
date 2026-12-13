@@ -69,6 +69,12 @@ state does not belong in `CustomerMaster` or `AgentState`.
 
 ## D
 
+### Delivery-Instruction Update
+
+A saved revision of what a customer wants the rider to do for a linked
+delivery order, not a change of address. Saving, notifying the rider and
+rider acknowledgement are separate outcomes.
+
 ### DeliverySummary
 
 An incoming fulfilment contract payload describing a delivery workflow update.
@@ -84,6 +90,11 @@ every other standard agent; an app that does not configure it never
 constructs or reaches this node.
 
 ## E
+
+### Escalation
+
+A request to pass a support issue from the Ordelo WhatsApp chat to Overwatch.
+It neither changes the order nor promises a reply.
 
 ### External Bounded Context
 
@@ -370,6 +381,11 @@ The system authorized to establish a fact. For orders this is persisted
 FoodOrder data; for payments and fulfilment it begins in the respective
 external system; runtime graph state is never the business source of truth.
 
+### Support Case
+
+An OrdeloAgent-owned record of an escalated issue. An open case is grouped
+by category and order, or by category and chat when there is no order.
+
 ## T
 
 ### TakeawaySummaryData
@@ -384,6 +400,11 @@ manages active/inactive lifecycle, correlation, and retention, but remains
 runtime orchestration state rather than business truth. The customer-accessible
 `/reset` is an Overwatch-only operational escape hatch that starts a new Thread
 lifecycle. Regular customers cannot use it to abandon an in-progress order.
+
+### Turn-Ending Tool
+
+In the Ordelo peer graph, a tool that handles the reply or lifecycle step
+and ends the current turn rather than returning control to the model.
 
 ## W
 

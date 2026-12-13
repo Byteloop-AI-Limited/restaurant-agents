@@ -1,0 +1,134 @@
+# Ordelo WhatsApp order support
+
+The Ordelo WhatsApp peer (`ORDELO_WA`) handles support on its own chat thread.
+OrdeloAgent owns support cases and rider instruction updates. The peer calls
+scoped database RPCs; it does not contact support staff or riders directly.
+See [deployment prerequisites](../apps/ordelo_agg/DEPLOYMENT.md#whatsapp-support-release).
+
+## Conversation and order facts
+
+- While an order is open, the prompt allows browsing restaurants, dishes,
+  prices and hours in chat. It tells the assistant not to ask for a postcode,
+  offer a menu link or a separate order, or change, switch or transfer the
+  open order. This is separate from the [shopping-link checkout check](adr/0030-ordelo-one-order-in-progress-per-chat.md).
+- For food changes or cancellation advice, give the order reference and the
+  restaurant phone if available. Otherwise direct the customer to **Track
+  order** on the receipt, then its help section. Use a valid phone from
+  unlocked details first, then `restaurant_master.public_phone`. Never guess
+  a number or give out a rider's number.
+- The first model step of an ordinary customer turn with an open order tries
+  a fresh `ordelo_wa_status` read. It does not change the selected order and
+  omits the facts if the read fails. The prompt also asks the model to call
+  `order_status` for timing and progress follow-ups rather than trust old chat
+  text. For a collection order, use its latest collection wording without
+  mentioning a rider or assuming the food is ready.
+- A scheduled pickup is not an arrival estimate or proof of pickup. For a
+  delivery on its way, the pickup event supplies an approximate UK pickup
+  time if known. At 30 minutes or more since that pickup, acknowledge the wait
+  and give the elapsed time and restaurant contact or the Track order help
+  route. Escalate as a late delivery if the customer asks for help.
+- When asked about payment, use the returned wording. Authorised means a card
+  hold, not a captured payment. If the order is already on its way, delivered
+  or collected and payment is still authorised, say the final charge is being
+  processed. Rider assignment does not prove capture.
+- Keep replies short and warm, using British English by default and following
+  the customer's language choice. Keep references, amounts and times exact.
+
+## Support actions
+
+`escalate_to_overwatch` calls `ordelo_wa_support_raise`. An explicit order
+cancellation or request for a person goes to support without a confirmation
+question. Asking whether cancellation is possible is advice only; STOP is a
+separate opt-out flow. Other reasons include a delivery marked delivered but
+reported missing, a late delivery when help is requested, wrong or missing
+items, food quality, an actual address change, a refund demand after declining
+to call the restaurant, uncertain payment evidence, or an unreachable restaurant.
+The prompt asks for one escalation per message and an optional short summary
+without phone numbers, addresses or codes.
+
+`raised` or `reminded` means the request was passed to support, not that a
+person has joined or will respond by a particular time. `recent` means support
+already has the case; use the UK time if returned. On failure, offer the
+restaurant phone or Track order help rather than retrying; for `no_access`, use
+the order finder. Escalation does not cancel, refund or change the order.
+
+`update_delivery_instructions` calls `rider_instruction_save` for a linked
+delivery. It replaces the previous instruction, so the prompt tells the
+assistant to combine an addition with instructions already saved in the chat
+unless the customer asks to replace them. A different address is an escalation,
+not a delivery instruction.
+
+- `saved`: confirm the update, or say the rider will see it when assigned if
+  there is no rider yet. Do not say it has been delivered or seen.
+- `too_late`: say the note can no longer be changed here and give the
+  restaurant contact if available. `unclear`: offer to pass it to support
+  and wait for agreement before escalating.
+- `not_delivery`: use the order's own collection status when returned and
+  offer the restaurant phone if available. Do not invent a status.
+- `no_access`: use the order finder. On `invalid` or an error, say it could
+  not be saved, offer the restaurant contact if available and do not retry.
+
+For either tool, an explicit order must already be linked to the chat. If
+omitted, the peer tries the linked selection, then the sole open order. Only
+escalation can proceed without an order. OrdeloAgent checks access again in SQL.
+
+## Replies and order events
+
+On ordinary model turns, reads in a mixed tool batch usually run first and
+other calls in that batch get a result asking the model to reissue them. At
+most one mutating tool runs per step. When a save or escalation competes with
+an eligible turn-ending reply, the action takes priority so the next reply can
+use its result. On a new chat, the prompt asks the welcome card to carry the
+support outcome. Order-event model turns expose only `update_customer`.
+
+Receipt quotes are chosen per send rather than added to every message. New
+receipts are unquoted. An order-event update uses the stored receipt only if it
+belongs to that event's order. Ordinary replies can default to the receipt for
+the tracked order. A **Check status** tap for another order can still inherit
+that default quote if a different order is already selected.
+
+On a `rider_instructions_acknowledged` event, the peer sends a fixed line
+without a model call: “Your rider has seen your updated delivery instructions.”
+It quotes the matching receipt if stored. The chat checkpoint records sent
+acknowledgements to suppress repeats of recent event keys. This is separate
+from any due progress update; a save alone never sends the acknowledgement.
+
+If an exception escapes a customer turn before a send attempt, the runner can
+send a short retry message. It does not send a second message after an ambiguous
+provider attempt and suppresses the fallback when the turn is recognised as
+an opt-out. This is not a welcome or model-outage fallback: an ordinary model
+failure handled inside the graph can still leave the customer without a reply.
+
+## Code references
+
+```code-ref
+file: apps/ordelo_agg/src/ordelo_wa_agent/graph.py
+symbol: build_graph
+feature: ordelo-whatsapp-support
+description: >
+  Runs the peer conversation, refreshes open-order facts and routes reads, support actions and replies.
+```
+
+```code-ref
+file: apps/ordelo_agg/src/ordelo_wa_agent/support_tools.py
+symbol: escalate
+feature: ordelo-whatsapp-support
+description: >
+  Resolves the linked order and calls the OrdeloAgent support-case RPC.
+```
+
+```code-ref
+file: apps/ordelo_agg/src/ordelo_wa_agent/support_tools.py
+symbol: update_instructions
+feature: ordelo-whatsapp-support
+description: >
+  Saves a linked delivery's instructions and returns the confirmed outcome.
+```
+
+```code-ref
+file: apps/ordelo_agg/src/ordelo_wa_agent/progress.py
+symbol: Progress
+feature: ordelo-whatsapp-support
+description: >
+  Reads scoped order facts and sends progress and rider acknowledgements on claimed events.
+```
