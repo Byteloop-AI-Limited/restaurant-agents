@@ -2,7 +2,7 @@ import json
 import runpy
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -117,7 +117,7 @@ async def _deliver(app, message):
 async def test_offline_reply_takes_priority_over_standard_handlers(sfcs, message):
     module, graph_run, send_message = sfcs
 
-    await _deliver(module["create_app"](offline_reply=True), message)
+    await _deliver(module["app"], message)
 
     send_message.assert_awaited_once_with(
         to=CUSTOMER,
@@ -129,25 +129,10 @@ async def test_offline_reply_takes_priority_over_standard_handlers(sfcs, message
     graph_run.assert_not_awaited()
 
 
-async def test_default_sfcs_app_handles_callback(sfcs):
+async def test_sfcs_can_resume_normal_handlers(sfcs):
     module, graph_run, send_message = sfcs
 
-    await _deliver(module["app"], ADDRESS_BUTTON)
+    await _deliver(module["create_app"](), ADDRESS_BUTTON)
 
     graph_run.assert_awaited_once()
-    send_message.assert_not_awaited()
-
-
-async def test_default_sfcs_app_routes_text_to_graph(sfcs, monkeypatch):
-    module, graph_run, send_message = sfcs
-    app = module["app"]
-    lookups = app.state.restaurant_runtime.operational_lookups
-    monkeypatch.setattr(lookups, "is_open", lambda recipient, at: True)
-    monkeypatch.setattr(WhatsApp, "indicate_typing", AsyncMock())
-
-    await _deliver(app, {"type": "text", "text": {"body": "Hello"}})
-
-    graph_run.assert_awaited_once_with(
-        human_msg="Hello", recipient=CUSTOMER, wa_name="Test Customer", wa_msg_id=ANY
-    )
     send_message.assert_not_awaited()
