@@ -1,4 +1,9 @@
-"""Phase 4 • update_delivery_instructions: RPC call, order scoping, wording rules, binding, and the rider-ack line."""
+"""Support instruction tool tests and customer mutating-tool binding checks.
+  Functions/Classes
+    . InstrDb
+  Key Functions:
+    . test_bound_tools_are_previous_plus_instructions_and_it_is_mutating
+"""
 
 import json
 from types import SimpleNamespace
@@ -136,8 +141,10 @@ async def test_bound_tools_are_previous_plus_instructions_and_it_is_mutating():
     model = FakeModel(call("send_welcome_message"))
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
-    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions"]
+    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions",
+                                 "share_rider_location"]
     assert "update_delivery_instructions" not in READ_ONLY_TOOLS
+    assert "share_rider_location" not in READ_ONLY_TOOLS
 
 
 async def test_event_only_binding_unchanged_and_hallucinated_call_dropped():

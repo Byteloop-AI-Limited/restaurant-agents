@@ -1,4 +1,9 @@
-"""Per-turn WhatsApp sender: thread replies and record provider attempts."""
+"""Per-turn WhatsApp sender that quotes order receipts and records provider attempts.
+  Functions/Classes
+    . quote_for, ThreadedSender
+  Key Functions:
+    . ThreadedSender.send_location - sends a quoted WhatsApp location pin through the turn client
+"""
 
 import time
 
@@ -49,6 +54,9 @@ class ThreadedSender:
 
     async def send_image(self, **kwargs):
         return await self._send("send_image", **kwargs)
+
+    async def send_location(self, **kwargs):
+        return await self._send("send_location", **kwargs)
 
     async def request_location(self, **kwargs):
         return await self._send("request_location", **kwargs)

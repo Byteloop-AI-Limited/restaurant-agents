@@ -1,3 +1,10 @@
+"""App assembly fakes and route tests for the Ordelo WhatsApp peer.
+  Functions/Classes
+    . FakeConfigDb, FakeWa, build
+  Key Functions:
+    . FakeWa.send_location - records location pins as ordinary offline provider sends
+"""
+
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,6 +98,10 @@ class FakeWa:
 
     async def send_image(self, **kwargs):
         self.sent.append({**_flatten({k: v for k, v in kwargs.items() if k != "caption"}), "text": kwargs["caption"]})
+
+    async def send_location(self, **kwargs):
+        self.sent.append(_flatten(kwargs))
+        return SimpleNamespace(id=f"wamid.sent{len(self.sent)}")
 
 
 def _flatten(kwargs):

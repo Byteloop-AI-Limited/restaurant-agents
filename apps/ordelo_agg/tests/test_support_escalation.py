@@ -1,4 +1,9 @@
-"""Phase 3 • escalate_to_overwatch: RPC arguments, order scoping, honest result wording, binding and routing."""
+"""Support escalation RPC tests, order scope, wording, and customer tool bindings.
+  Functions/Classes
+    . SupportDb
+  Key Functions:
+    . test_bound_tools_are_the_previous_list_plus_escalation - covers the complete mutating customer tool set
+"""
 
 import json
 from types import SimpleNamespace
@@ -155,7 +160,8 @@ async def test_bound_tools_are_the_previous_list_plus_escalation():
     model = FakeModel(call("send_welcome_message"))
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
-    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions"]
+    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions",
+                                 "share_rider_location"]
 
 
 async def test_event_only_binding_is_unchanged():

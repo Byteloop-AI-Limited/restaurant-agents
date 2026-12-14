@@ -1,4 +1,9 @@
-"""Phase 1 • conversation: prompt rules, restaurant phone only from unlocked details, discovery while an order is open."""
+"""Support conversation rules, unlocked restaurant contacts, and customer tool bindings.
+  Functions/Classes
+    . OLD_TOOLS
+  Key Functions:
+    . test_bound_tool_names_are_unchanged - preserves the customer-only support tool set
+"""
 
 import json
 from types import SimpleNamespace
@@ -69,7 +74,8 @@ async def test_bound_tool_names_are_unchanged():
     model = FakeModel(call("send_welcome_message"))
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
-    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions"]
+    assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions",
+                                 "share_rider_location"]
 
 
 async def test_event_turn_still_binds_update_customer_alone():

@@ -1,4 +1,9 @@
-"""Phase 2 support facts: approximate pickup time, payment wording, restaurant contact."""
+"""Support facts: pickup timing, payment wording, contacts, and rider-location freshness.
+  Functions/Classes
+    . row
+  Key Functions:
+    . test_rider_location_prompt_and_fresh_pin_fact - keeps the location rule and pin fact in the model context
+"""
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -25,6 +30,12 @@ async def status(r, now):
 
 
 PICK = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+
+
+def test_rider_location_prompt_and_fresh_pin_fact():
+    for needle in ["share_rider_location", "EVERY question about where the rider or food is right now",
+                   'Never say "tracking" or "live"', "We've already asked your rider twice", "last_rider_pin_at"]:
+        assert needle in PROMPT, needle
 
 
 @pytest.mark.parametrize(("delta", "minutes", "long"), [

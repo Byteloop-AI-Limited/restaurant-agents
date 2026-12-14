@@ -1,4 +1,4 @@
-"""Order status, the payment receipt and agent-run order events over OrdeloAgent's ordelo_wa_* RPCs.
+"""Order status, payment receipts, order events, and rider-location wakes over OrdeloAgent RPCs.
     . RPCs (OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_progress.sql): ordelo_wa_status,
       ordelo_wa_order_event_claim/finish, ordelo_wa_rich_claim, ordelo_wa_private_link_claim,
       ordelo_wa_handover_claim; graph.py calls ordelo_wa_redeem_invitation (with its 'receipt' key),
@@ -28,7 +28,7 @@
     . finish(accepted) is True when a send returned (or for a not-due record); it always runs in finally.
   Functions/Classes
     . label, render, render_receipt, order_page, render_details, _wall, _order_start
-    . Progress (rpc, status, order_event, _order_event, order_page_url, details, _handover, _release)
+    . Progress (rpc, status, order_event, rider_location, _order_event, order_page_url, details, _handover, _release)
 """
 
 import asyncio
@@ -287,6 +287,40 @@ class Progress:
         handover = await self._order_event(ticket, runner, claim)
         if handover:
             await self._handover(ticket, runner)
+
+    async def rider_location(self, ticket: str, runner: Any) -> None:
+        """Claim a fulfilled pin once, send it while holding its chat lock, note a success, then finish the ticket."""
+        try:
+            claim = await self.rpc("ordelo_wa_rider_location_claim", p_ticket=ticket)
+            if not isinstance(claim, dict) or claim.get("result") != "claimed":
+                return
+            from langchain_core.messages import AIMessage
+            from ordelo_wa_agent.graph import RunContext
+            from ordelo_wa_agent.rider_location import deliver_pin, pin_name, pin_note
+            from ordelo_wa_agent.runner import THREAD_ID
+            from ordelo_wa_agent.send import ThreadedSender
+
+            destination, thread_id = claim.get("destination"), claim.get("chat_thread_id")
+            if not isinstance(destination, str) or not THREAD_ID.fullmatch(str(thread_id)):
+                return
+            sent = False
+            async with runner.locked(destination):
+                state = await runner.snapshot(thread_id)
+                claim["reply_to_message_id"] = quote_for(state, claim.get("order_number"))
+                sent = await deliver_pin(claim, ThreadedSender(self.wa, state))
+                details = pin_name(claim)
+                if sent and details:
+                    _, taken_at, _ = details
+                    pins = dict(state.get("rider_pins") or {})
+                    pins[claim["order_number"]] = str(claim["observed_at"])
+                    await runner.run(
+                        RunContext(destination, thread_id), persist_only=True,
+                        message=AIMessage(content=pin_note(taken_at)),
+                        state_update_dict={"rider_pins": pins},
+                    )
+            await self.rpc("ordelo_wa_rider_location_finish", p_ticket=ticket, p_sent=sent)
+        except Exception as exc:
+            logger.warning("ordelo_wa: rider location wake failed error_type={}", type(exc).__name__)
 
     async def _order_event(self, ticket: str, runner: Any, claim: dict) -> bool:
         from langchain_core.messages import SystemMessage

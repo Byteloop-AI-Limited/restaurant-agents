@@ -1,4 +1,4 @@
-"""Compose the Ordelo WA peer's bound client, LangGraph and wake routes.
+"""Compose the Ordelo WA peer's bound client, LangGraph, and narrow wake routes.
     . Binds one WhatsApp client and registers conversation, status and optional public-hold handlers
     . WhatsApp delivery statuses are logged by message_ref (a short digest), never by wamid or phone
   Functions/Classes
@@ -7,6 +7,7 @@
     . log_message_status
     . create_ordelo_wa_app
     . EntryStatusRequest
+    . rider_location_wake
   Routes
     . POST /entry-status: the shopping-link in-progress check OrdeloAgent calls (ADR 0030); fails with 503, never
       returns or logs the customer's phone or the token hash
@@ -236,6 +237,11 @@ def create_ordelo_wa_app(
     @app.post("/order-event-wake", include_in_schema=False, status_code=204)
     async def order_event_wake(background: BackgroundTasks, ticket: UUID = Header(alias="X-Ordelo-Event")):
         background.add_task(_process_wake, progress.order_event, ticket, runner)
+        return Response(status_code=204)
+
+    @app.post("/rider-location-wake", include_in_schema=False, status_code=204)
+    async def rider_location_wake(background: BackgroundTasks, ticket: UUID = Header(alias="X-Ordelo-Location")):
+        background.add_task(_process_wake, progress.rider_location, ticket, runner)
         return Response(status_code=204)
 
     @app.post(

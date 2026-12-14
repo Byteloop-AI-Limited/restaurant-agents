@@ -3,7 +3,8 @@
     . The RPC ordelo_wa_support_raise records or claims the case and, when an alert is due, asks OrdeloAgent to send
       the Telegram message; this module never sends anything and never repeats a call.
   Functions/Classes
-    . Category, CATEGORIES, escalate, update_instructions (phase 4: rider_instruction_save, defined in OrdeloAgent
+    . Category, CATEGORIES, RiderLocationOutcome, escalate, update_instructions, rider_location (phase 4:
+      rider_instruction_save, defined in OrdeloAgent
       ordelo_datamodels/ordering/rider_instruction_update.sql)
   Key Functions:
     . escalate - resolve the order (linked to this chat only), call the RPC with the verified sender, map the result
@@ -15,6 +16,8 @@ from typing import Any, Literal, get_args
 from zoneinfo import ZoneInfo
 
 from loguru import logger
+
+from ordelo_wa_agent.rider_location import deliver_pin, pin_name
 
 Category = Literal[
     "human_request", "cancellation_request", "missing_delivery", "late_delivery", "wrong_or_missing_items",
@@ -105,3 +108,55 @@ async def _collection_status(progress, sender: str, order: str) -> str | None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("ordelo_wa: collection status for instructions failed error_type={}", type(exc).__name__)
         return None
+
+
+LOCATION_RESULTS = frozenset({
+    "prompt", "waiting", "replay", "not_picked_up", "not_inflight", "no_access", "not_delivery", "invalid",
+})
+
+
+class RiderLocationOutcome(dict):
+    """A model-safe location result with pin metadata kept off the tool JSON."""
+
+    def __init__(self, public: dict, *, order: str | None = None, observed_at: str | None = None) -> None:
+        super().__init__(public)
+        self.order = order
+        self.observed_at = observed_at
+
+
+async def rider_location(progress, sender: str, message_id: str | None, order_number: str | None, *,
+                         linked: set[str], selected: str | None, tracked: str | None, location_sender) -> dict:
+    """Request a location for a linked order and deliver a fresh claimed pin in this already locked turn."""
+    requested = order_number.strip().upper() if order_number and order_number.strip() else None
+    order = (requested if requested in linked else None) if requested else (selected if selected in linked else tracked)
+    if order is None:
+        return {"result": "no_access"}
+    try:
+        data = await progress.rpc(
+            "ordelo_wa_rider_location_request", p_sender=sender, p_order_number=order, p_message_id=message_id
+        )
+    except Exception as exc:
+        logger.warning("ordelo_wa: rider location request failed error_type={}", type(exc).__name__)
+        return {"result": "error"}
+    result = data.get("result") if isinstance(data, dict) else None
+    if result not in LOCATION_RESULTS | {"pin", "limit_reached"}:
+        return {"result": "error"}
+    if result not in {"pin", "limit_reached"} or not data.get("ticket"):
+        return {"result": result}
+    try:
+        claim = await progress.rpc("ordelo_wa_rider_location_claim", p_ticket=data["ticket"])
+    except Exception as exc:
+        logger.warning("ordelo_wa: rider location claim failed error_type={}", type(exc).__name__)
+        return {"result": result, "pin_sent": False} if result == "limit_reached" else {"result": "error"}
+    if not isinstance(claim, dict) or claim.get("result") != "claimed":
+        return {"result": result, "pin_sent": False} if result == "limit_reached" else {"result": "error"}
+    claim["reply_to_message_id"] = getattr(location_sender, "default_quote", None)
+    sent = await deliver_pin(claim, location_sender)
+    await progress.rpc("ordelo_wa_rider_location_finish", p_ticket=data["ticket"], p_sent=sent)
+    details = pin_name(claim)
+    if not sent or not details:
+        return {"result": "limit_reached", "pin_sent": False} if result == "limit_reached" else {"result": "error"}
+    public = {"result": "limit_reached", "pin_sent": True, "taken_at": details[1]} if result == "limit_reached" else {
+        "result": "pin_sent", "taken_at": details[1], "kind": details[2],
+    }
+    return RiderLocationOutcome(public, order=claim["order_number"], observed_at=str(claim["observed_at"]))

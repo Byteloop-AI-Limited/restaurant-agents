@@ -1,4 +1,9 @@
-"""Peer graph execution on the OrdeloAgent thread allocator and Postgres checkpointer."""
+"""Peer graph execution on the OrdeloAgent thread allocator and Postgres checkpointer.
+  Functions/Classes
+    . ThreadDatabase, GraphRunner
+  Key Functions:
+    . GraphRunner.customer_turn - supplies the inbound WhatsApp message id to customer-scoped tools
+"""
 
 import asyncio
 import re
@@ -147,7 +152,8 @@ class GraphRunner:
                     content = "[Check status selected]"
                 context = RunContext(
                     sender, thread_id, now=now, callback=callback, callback_context=callback_context,
-                    menu_callback=menu_callback, check_status=check_status, check_order=check_order, **fields)
+                    menu_callback=menu_callback, check_status=check_status, check_order=check_order,
+                    message_id=message_id, **fields)
                 await self.run(
                     context,
                     message=HumanMessage(content=content, id=message_id), wa_name=display_name(wa_name),
