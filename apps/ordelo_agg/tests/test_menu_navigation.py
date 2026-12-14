@@ -12,7 +12,6 @@ from pywa_async.api import GraphAPIAsync
 from ordelo_wa_agent import messages
 from ordelo_wa_agent.discovery import CatalogueTown
 from ordelo_wa_agent.graph import button_payload
-from ordelo_wa_agent.progress import NO_ACCESS
 from ordelo_wa_agent.settings import HOLD_ENV
 
 from test_app import BASE, PHONE, FakeConfigDb, FakeModel, build, call, runner
@@ -264,8 +263,12 @@ async def test_expired_card_and_thread_rollover_cannot_start_a_location_request(
 
 
 async def test_bound_status_button_and_followup_use_fresh_authorized_order(peer):
-    p = peer(call("update_customer", message="The restaurant is preparing your food."),  # the due event's agent run
-             call("order_status"), call("send_options", text="Placed four minutes ago.", options=["Check status"]))
+    p = peer(call("update_customer", message="The restaurant is preparing your food."),
+             call("order_status", order_number=ORDER), call("send_options", text="The order is on its way."),
+             call("order_status"), call("send_options", text="Placed four minutes ago."),
+             call("order_status", all_orders=True),
+             call("send_options", text="Which order?", order_numbers=[ORDER, COLLECTION]),
+             call("order_status", order_number=ORDER), call("send_menu_link"))
     graph = runner(p.app)
     thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
     first_event = event(p.db, thread, 1, update_due=True, started=True, name="preparing")
@@ -281,20 +284,17 @@ async def test_bound_status_button_and_followup_use_fresh_authorized_order(peer)
         {"order_number": COLLECTION, "state": "ready_for_collection", "collection": True},
     ]
     await post(p, "bound", "interactive", body=bound, ref=card.id)
-    text = p.sends[-1].body["body"]["text"]
-    assert text == f"{ORDER} · Your rider has picked up your order and will be with you shortly."
-    assert list(choices(p.sends[-1])) == ["Check status"]  # in progress without an order page: never Open menu
+    assert p.sends[-1].body["body"] == "The order is on its way."
     assert (await state(p.app))["selected_order"] == ORDER
     await post(p, "follow-up", body="How long?")
     assert '"elapsed_since_placement_minutes": 4' in str([msg.content for msg in p.model.inputs[-1]])
-    assert [args["p_order_number"] for name, args in p.db.requests if name == "ordelo_wa_status"] == [ORDER, ORDER, ORDER]  # + fresh facts
+    assert [args["p_order_number"] for name, args in p.db.requests if name == "ordelo_wa_status"] == [ORDER, ORDER, ORDER]
     assert p.clock_reads == [NOW, NOW]
     await post(p, "legacy", "interactive", body=button_payload("/OrdeloOption", label="Check status"), ref=card.id)
-    assert ORDER in p.sends[-1].body["body"]["text"] and COLLECTION in p.sends[-1].body["body"]["text"]
+    assert list(choices(p.sends[-1])) == [ORDER, COLLECTION]
     assert (await state(p.app))["selected_order"] is None
     p.db.status.pop(0)
     await post(p, "bound-expired", "interactive", body=bound, ref=card.id)
-    assert p.sends[-1].body["body"]["text"] == NO_ACCESS
     assert (await state(p.app))["retain_thread"]
     assert not hasattr(p.db, "profile_reads")
 
@@ -325,5 +325,5 @@ async def test_check_status_gives_the_pickup_eta_without_arrival_add_ons(peer):
     }]
     await post(p, "bound-before-pickup", "interactive", ref=p.sends[-1].id,
                body=button_payload("/OrdeloCheckStatus", order_number=ORDER))
-    assert p.sends[-1].body["body"]["text"] == (
+    assert p.sends[-1].body["body"] == (
         f"{ORDER} · A rider has been assigned and the restaurant is preparing your food. The rider will collect it from the restaurant at 01:08 UK time.")

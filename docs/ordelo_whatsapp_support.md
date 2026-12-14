@@ -112,8 +112,34 @@ support outcome. Order-event model turns expose only `update_customer`.
 Receipt quotes are chosen per send rather than added to every message. New
 receipts are unquoted. An order-event update uses the stored receipt only if it
 belongs to that event's order. Ordinary replies can default to the receipt for
-the tracked order. A **Check status** tap for another order can still inherit
-that default quote if a different order is already selected.
+the tracked order; status replies quote only the order they concern.
+
+## Order-started chat and inactivity
+
+On a paid claim with no active chat, the peer starts a thread, seeds the name
+from the previous checkpoint when available, sends the paid receipt, then greets
+and states the current status without claiming restaurant acceptance prematurely.
+Replies resume that thread. Checkout's `customer_name` fallback is normally null
+because checkout stores a synthetic W-key, not a typed name.
+
+Unpaid checkout events never create a chat, retain it or block the menu. The
+stale job and peer recheck use the same close-due predicate: the later of idle
+expiry and qualifying checkout activity plus grace (0–30 minutes, default 15).
+Unpaid order activity counts only within its 35-minute acceptance window; the
+24-hour cap overrides retention and grace. Old checkpoints already retained by
+an unpaid order release only at that cap. See [ADR-0033](adr/0033-ordelo-unpaid-checkouts-not-chat-orders.md).
+
+## Check status
+
+A generic or per-order **Check status** tap runs the model, forced to call
+`order_status` first for fresh authorised chat orders. No result leads to the menu
+flow (a location choice when no shopping location is known); one result gets a
+status answer. Several get per-order callbacks: up to three reply buttons, or a
+list of up to ten orders. Unpaid checkouts are excluded by the status RPC and
+are not mentioned. The prompt forbids payment links and copying a basket.
+A tap after closure allocates a new thread. If the model fails or sends nothing,
+a deterministic lookup supplies the same menu, status or choices; an ambiguous
+send is not retried.
 
 On a `rider_instructions_acknowledged` event, the peer sends a fixed line
 without a model call: “Your rider has seen your updated delivery instructions.”

@@ -220,7 +220,15 @@ def _wall(state: dict[str, Any]) -> str | None:
     return f"{pickup} UK time" if isinstance(pickup, str) and WALL_TIME.fullmatch(pickup) else None
 
 
-def _order_start(claim: dict) -> str:
+def _order_start(claim: dict, receipt_text: str | None = None, page: str | None = None, *, paid: bool = False) -> str:
+    if paid:
+        result = ("This chat starts from a paid order. "
+                  f"This conversation started from an update on order {claim['order_number']}; "
+                  "the customer's earlier chat is in a closed thread.")
+        if receipt_text:
+            result += (f" The customer was sent this receipt:\n{receipt_text}"
+                       + (f"\nTrack order page: {page}" if page else ""))
+        return result
     return (
         f"This conversation started from an update on order {claim['order_number']}; "
         "the customer's earlier chat is in a closed thread"
@@ -325,6 +333,7 @@ class Progress:
     async def _order_event(self, ticket: str, runner: Any, claim: dict) -> bool:
         from langchain_core.messages import SystemMessage
         from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
+        from ordelo_wa_agent.messages import display_name
         from ordelo_wa_agent.runner import THREAD_ID
         from ordelo_wa_agent.send import ThreadedSender
 
@@ -332,7 +341,7 @@ class Progress:
         handover = False
         thread_id, sender = claim["chat_thread_id"], claim["destination"]
         try:
-            if not THREAD_ID.fullmatch(thread_id) or not PHONE.fullmatch(sender):
+            if not THREAD_ID.fullmatch(thread_id or "") or not PHONE.fullmatch(sender or ""):
                 return False
             async with runner.locked(sender):
                 state = await runner.snapshot(thread_id)
@@ -351,8 +360,21 @@ class Progress:
                 if order_number not in pages and (url := await self.order_page_url(claim)):
                     pages[order_number] = url
                     updates["order_pages"] = pages
+                paid_start = bool(claim.get("thread_started") and milestone.get("state")
+                                  and milestone["state"] != "awaiting_payment")
                 if claim.get("thread_started"):
                     updates["welcomed"] = True
+                if paid_start:
+                    previous_name = None
+                    if claim.get("previous_thread_id"):
+                        try:
+                            previous = await runner.snapshot(claim["previous_thread_id"])
+                            previous_name = display_name(previous.get("wa_name"))
+                        except Exception as exc:
+                            logger.warning("ordelo_wa: previous thread name unavailable error_type={}", type(exc).__name__)
+                    if name := previous_name or display_name(claim.get("customer_name")):
+                        updates["wa_name"] = name
+                receipt_text = None
                 try:
                     receipt = await self.rpc("ordelo_wa_receipt_claim", p_ticket=ticket)
                 except Exception as exc:  # nothing was claimed or sent; the update still goes
@@ -368,7 +390,8 @@ class Progress:
                         else:
                             sent = await receipt_sender.send_message(to=sender, text=receipt_text)
                     except Exception as exc:  # ambiguous attempt (ADR 0006): no update follows, unconfirmed
-                        logger.warning("ordelo_wa: receipt send failed error_type={}", type(exc).__name__)
+                        logger.warning("ordelo_wa: receipt send refused or failed order={} error_type={}",
+                                       order_number, type(exc).__name__)
                         return False
                     updates.update(order_number=order_number, reply_to_msg_id=getattr(sent, "id", None))
                     await runner.run(RunContext(sender, thread_id), persist_only=True,
@@ -385,22 +408,36 @@ class Progress:
                 if event_keys:
                     history += f" Recorded events: {event_keys}."
                 if claim.get("thread_started"):
-                    history = f"{_order_start(claim)}. {history}"
+                    history = f"{_order_start(claim, receipt_text, pages.get(order_number), paid=paid_start)}. {history}"
                 sender_adapter = ThreadedSender(self.wa, state, event=True, quote=quote_for(state, order_number))
                 context = RunContext(sender, thread_id, wa_client=sender_adapter,
                                      event={"order_number": order_number, "version": version,
-                                            "milestone": milestone} if claim["update_due"] else None)
+                                            "milestone": milestone, "order_started": paid_start} if claim["update_due"] else None)
                 if claim["update_due"]:
                     try:
-                        await runner.run(context, message=SystemMessage(content=history + " Call update_customer once with this wording unchanged."),
+                        instruction = ((" Greet once by name if known, acknowledge the payment and state the current status (not confirmed or"
+                                        " accepted before the restaurant accepts); call update_customer once.")
+                                       if paid_start else " Call update_customer once with this wording unchanged.")
+                        await runner.run(context, message=SystemMessage(content=history + instruction),
                                          state_update_dict=updates)
                     except Exception as exc:
                         logger.warning("ordelo_wa: event run failed error_type={}", type(exc).__name__)
                     if not sender_adapter.attempted:
-                        await sender_adapter.send_message(to=sender, text=text)
+                        fallback = text
+                        if paid_start:
+                            name = display_name(state.get("wa_name") or updates.get("wa_name"))
+                            fallback = f"Hi{', ' + name if name else ''}! {text}"
+                        try:
+                            await sender_adapter.send_message(to=sender, text=fallback)
+                        except Exception as exc:
+                            logger.warning("ordelo_wa: event send refused or failed order={} error_type={}",
+                                           order_number, type(exc).__name__)
+                            return False
                         await runner.run(RunContext(sender, thread_id), persist_only=True,
-                                         message=SystemMessage(content=f"Already sent to the customer: {text}"))
+                                         message=SystemMessage(content=f"Already sent to the customer: {fallback}"))
                     accepted = sender_adapter.returned
+                    if sender_adapter.attempted and not accepted:
+                        logger.warning("ordelo_wa: event send refused or failed order={}", order_number)
                 else:
                     await runner.run(context, message=SystemMessage(content=history), persist_only=True,
                                      state_update_dict=updates)

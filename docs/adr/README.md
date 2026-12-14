@@ -47,6 +47,7 @@ decision; add a new ADR that supersedes it.
 | [0030](0030-ordelo-one-order-in-progress-per-chat.md) | Accepted | A shopping link cannot start an order while its chat has one in progress |
 | [0031](0031-ordelo-claimed-link-proves-chat-for-saved-details.md) | Accepted | A claimed shopping link proves the chat for saved details (retires profile_return) |
 | [0032](0032-ordelo-wa-prelaunch-guard.md) | Accepted | Hold public Ordelo WhatsApp conversations |
+| [0033](0033-ordelo-unpaid-checkouts-not-chat-orders.md) | Accepted | Unpaid checkouts are not chat orders; paid order-started chats |
 
 ## Creating an ADR
 

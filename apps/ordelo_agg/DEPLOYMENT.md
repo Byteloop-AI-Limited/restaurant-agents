@@ -28,6 +28,17 @@ This runs `fly deploy . --config apps/ordelo_agg/fly.toml --build-arg APP_PACKAG
 Point the Ordelo number's webhook at this app by hand, for this number only. Check `GET /healthz` and
 `GET /identity` (`{"app":"ORDELO_WA","waba_namespace":"ordelo_wa"}`).
 
+## Unpaid checkout and inactivity release (14 Dec 2026)
+
+Apply the OrdeloAgent SQL before deploying the peer that calls the new close-due
+predicate. That SQL was applied live at about 18:05 UTC; it is ahead of the
+committed files. The updated peer was verified locally but Fly `ordelo-wa-agg`
+still runs the old code: deploy the peer to complete the release. The old peer
+is SQL-compatible but can retain an unpaid order already in an active chat and
+block its menu, lacks the order-started greeting, and can return the generic
+Check status button. See [ADR-0033](../../docs/adr/0033-ordelo-unpaid-checkouts-not-chat-orders.md)
+and the [run report](../../../OrdeloAgent/docs/releases/verify-test-order-local-setup-2026-12-14-ordelo-wa-unpaid-checkout.md).
+
 ## WhatsApp public hold
 
 Set `ORDELO_WA_HOLD` in the Ordelo WhatsApp peer's process environment.

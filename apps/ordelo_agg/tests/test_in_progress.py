@@ -170,18 +170,18 @@ async def test_order_page_makes_replies_track_order_cards():
     assert (refusal["text"], refusal["url"], refusal["button"]) == (DELIVERY_REFUSAL, PAGE, "Track order")
 
 
-async def test_check_status_tap_is_a_track_order_card():
+async def test_check_status_tap_is_a_model_status_reply():
     from ordelo_wa_agent.graph import button_payload
 
-    o = await open_order(town="orpington")
+    o = await open_order(call("order_status", all_orders=True),
+                         call("send_options", text="The order is preparing."), town="orpington")
     o.db.status = [{"order_number": ORDER, "state": "preparing", "collection": False, "pickup": "18:40"}]
     update = SimpleNamespace(id="check", from_user=SimpleNamespace(wa_id=PHONE),
                              data=button_payload("/OrdeloOption", label="Check status"), reply_to_message=None)
     await o.inbound.callback(o.wa, update)
     sent, = o.wa.sent[o.before:]
     sent.pop("_id", None)
-    assert sent == {"to": PHONE, "text": f"{ORDER} · The restaurant is preparing your food. The rider will collect it from the restaurant at 18:40 UK time.",
-                    "url": PAGE, "button": "Track order"}
+    assert sent == {"to": PHONE, "text": "The order is preparing."}
 
 
 async def test_terminal_order_releases_the_guard():

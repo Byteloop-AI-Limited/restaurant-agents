@@ -2,7 +2,7 @@
 
 ## Overview
 
-Restaurant conversation cleanup is coordinated directly by PostgreSQL. The existing five-minute `pg_cron` entry calls `job_terminate_stale_active_threads()`; the Ordelo FastAPI service is not in the dispatch path.
+Restaurant conversation cleanup is coordinated directly by PostgreSQL. The every-minute `pg_cron` entry calls `job_terminate_stale_active_threads_new()`; the Ordelo FastAPI service is not in the dispatch path.
 
 The job selects stale active restaurant threads, reads retention from the latest LangGraph root checkpoint, and sends one batch directly to each restaurant service. SFCS and Elai trust that selection and ask the graph to call `terminate_conversation` without an additional preflight database query.
 
@@ -19,6 +19,8 @@ For each active thread with a non-null `last_access_dtts`:
 5. Skip only when `checkpoint.channel_values.retain_thread` is JSON boolean `true`. Missing, null, false, or malformed values are treated as not retained.
 6. Resolve `{REST_REF}_APP_URL` from `ordelo_config`.
 7. POST one unbounded batch per restaurant to `/thread-hooks/{rest_ref}/terminate-stale-active-threads`.
+
+ORDELO_WA uses `ordelo_wa_thread_close_due(thread_id, recipient)` instead of the restaurant timeout. It allows a configurable checkout grace (default 15 minutes, `ORDELO_WA_CHECKOUT_GRACE_MINUTES` 0–30; zero disables it) after an entry claim or qualifying unpaid web order/event within its 35-minute accept window. The peer's `ThreadDatabase.stale()` rechecks the same predicate before closing. The 24-hour idle cap overrides both grace and checkpoint retention.
 
 The legacy `thread.retain_thread` column is not used by this job. It remains in the schema for compatibility with older thread-management functions.
 
@@ -49,8 +51,8 @@ Failures are isolated per thread and recorded in restaurant logs with `job_run_i
 ## Delivery and failure semantics
 
 - Delivery is at least once; there is no database lease or deduplication claim across requests.
-- Changes after database selection are intentionally not rechecked; a thread that becomes active before background execution can still be terminated.
-- Failed or timed-out restaurant POSTs are not retried within the same SQL invocation. Still-active threads are reconsidered by the next five-minute run.
+- Restaurant services do not recheck after selection; a thread that becomes active before background execution can still be terminated. The ORDELO_WA peer rechecks before closing.
+- Failed or timed-out restaurant POSTs are not retried within the same SQL invocation. Still-active threads are reconsidered by the next minute's run.
 - Missing or empty `{REST_REF}_APP_URL` values skip that restaurant without blocking other batches.
 - The direct endpoint is currently unauthenticated.
-- The existing pg_cron registration is retained and must call `job_terminate_stale_active_threads()` with a five-minute cadence.
+- The existing pg_cron registration is retained and must call `job_terminate_stale_active_threads_new()` every minute.

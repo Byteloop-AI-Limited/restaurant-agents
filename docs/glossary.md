@@ -48,6 +48,18 @@ One Ordelo WhatsApp conversation with one customer number in the Peer
 Application, from its first customer message or order update until closure. It is the `ORDELO_WA`
 Thread that the peer's conversation graph runs on, distinct from a web thread.
 
+### Checkout Grace
+
+A configurable interval (0–30 minutes, default 15) after qualifying checkout
+activity during which an idle Ordelo chat stays open, subject to the 24-hour cap.
+Unpaid order activity qualifies only within its 35-minute acceptance window.
+
+### Close Due
+
+The idle deadline used by the stale job and peer recheck: the later of last
+access plus the idle timeout and latest qualifying checkout activity plus grace.
+Paid-order retention and the 24-hour cap are separate checks.
+
 ### ContextSchema
 
 The per-run LangGraph context carrying the exact application runtime resources,
@@ -167,10 +179,10 @@ or registry. Each app normally supplies a partially applied
 
 ### Linked Order
 
-An order whose WhatsApp updates were set up from a particular Chat Thread, by an
-ordering link that thread sent or an invitation redeemed in it. Only that Chat
-Thread receives the order's events (as Order Events), and only while it is
-active; a matching phone number alone does not link an order.
+An order whose WhatsApp updates were set up through an ordering link sent by a
+Chat Thread or an invitation redeemed in it. The subscription binds the order
+to the destination; a matching phone number alone does not link an order. A paid
+order event can start a new Chat Thread when the previous one is closed.
 
 ## N
 
@@ -186,9 +198,16 @@ One node in the standard LangGraph: `triage_agent`, `delivery_agent`, or
 One versioned row of OrdeloAgent's `ordelo_wa_order_event` queue for a Linked
 Order: a milestone snapshot plus the order's customer events not yet carried by
 an earlier row. Versions rise per order. The claim resolves the current Chat Thread for the
-subscription's destination, opening a thread when needed. The Peer Application records the
+subscription's destination. A paid event may open a thread; an unpaid event uses
+only an active thread, or is dropped with `no_chat`. The Peer Application records an eligible
 event there and sends an update when one is due. A newer pending row carries forward a superseded
 row's events. Versions already recorded or older leave the thread state unchanged.
+
+### Order-started Chat
+
+A Chat Thread created by a paid order claim when no chat is active. The peer
+seeds the earlier WhatsApp name when available, sends the paid receipt, and
+then greets and states the current status. Later customer replies resume it.
 
 ### OrderItem
 
@@ -405,6 +424,14 @@ lifecycle. Regular customers cannot use it to abandon an in-progress order.
 
 In the Ordelo peer graph, a tool that handles the reply or lifecycle step
 and ends the current turn rather than returning control to the model.
+
+## U
+
+### Unpaid Checkout / Unfinished Checkout
+
+A web checkout whose order still has `payment_status='requires_payment'`. It
+is not a chat order or an order in progress: it does not retain a chat, block a
+menu link, appear in chat status, or create a thread. See [ADR-0033](adr/0033-ordelo-unpaid-checkouts-not-chat-orders.md).
 
 ## W
 

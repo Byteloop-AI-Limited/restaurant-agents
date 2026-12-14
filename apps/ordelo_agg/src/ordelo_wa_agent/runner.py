@@ -57,9 +57,11 @@ class ThreadDatabase:
         return await self.call("SELECT public.ordelo_wa_entry_destination(%s)", (token_hash,))
 
     async def stale(self, thread_id: str, sender: str) -> str | None:
+        """'idle_cap', 'idle' or None. The idle test is the stale job's own predicate (idle timeout plus checkout grace,
+        OrdeloAgent agent_threads/ordelo_wa_threads.sql ordelo_wa_thread_close_due), so job and recheck agree."""
         return await self.call(
             "SELECT (SELECT CASE WHEN last_access_dtts <= CURRENT_TIMESTAMP - interval '24 hours' THEN 'idle_cap' "
-            "WHEN last_access_dtts < CURRENT_TIMESTAMP - make_interval(mins => public.ordelo_wa_stale_minutes()) "
+            "WHEN public.ordelo_wa_thread_close_due(thread_id, recipient) "
             "THEN 'idle' END FROM public.thread WHERE thread_id = %s AND recipient = %s "
             "AND agent = 'ORDELO_WA' AND is_active IS TRUE)",
             (thread_id, sender),
@@ -149,7 +151,7 @@ class GraphRunner:
                 elif menu_callback:
                     content = f"[{MENU_TITLES[menu_callback.action]} selected]"
                 elif check_status:
-                    content = "[Check status selected]"
+                    content = f"[Check status selected: {check_order}]" if check_order else "[Check status selected]"
                 context = RunContext(
                     sender, thread_id, now=now, callback=callback, callback_context=callback_context,
                     menu_callback=menu_callback, check_status=check_status, check_order=check_order,
@@ -159,6 +161,18 @@ class GraphRunner:
                     message=HumanMessage(content=content, id=message_id), wa_name=display_name(wa_name),
                     state_update_dict=None if callback or menu_callback or check_status else {"consent_prompt_until": 0},
                 )
+                if check_status and not context.wa_client.attempted:
+                    # Model failures and empty model responses must not strand a fresh thread silently.
+                    state = await self.snapshot(thread_id)
+                    result, updates = await self.services.status(context, state, check_order, all_orders=True)
+                    orders = result.get("orders") or []
+                    if len(orders) > 1:
+                        await self.services.status_choices(context, "Which order do you mean?", orders)
+                    elif orders:
+                        await self.services.text_reply(context, {**state, **updates}, orders[0]["progress"])
+                    else:
+                        updates.update(await self.services.menu(context, state))
+                    await self.run(RunContext(sender, thread_id), persist_only=True, state_update_dict=updates)
         except Exception as exc:
             logger.warning("ordelo_wa: customer turn failed error_type={}", type(exc).__name__)
             # Send one honest fallback unless this turn already tried to send (an ambiguous attempt may have

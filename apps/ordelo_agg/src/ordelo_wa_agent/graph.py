@@ -1,7 +1,7 @@
 """Ordelo's app-owned conversation, scoped tools and deterministic event actions.
     . Depends on LangGraph/LangChain, pywa buttons, RT CallbackButtonData and RT agent_harness.update_customer
       (imported as is: ADR 0029 amendment), and the peer's progress, messages, consent, menu and timing modules.
-    . Customer turns: START routes by RunContext to redeem (token turn, ends the turn), callback, status_button,
+    . Customer turns: START routes by RunContext to redeem (token turn, ends the turn), callback,
       validate_menu/send_menu, send_private_details or the model; the model binds only the customer tools.
     . A paid invitation's redeem sends the payment receipt as a Track order card when the receipt carries the
       checkout town (Progress.order_page_url), else as a Find order card.
@@ -21,7 +21,7 @@
     . order_record, retain_orders, in_progress, open_order, tracked_order, button_payload
     . customer_input, build_graph, _tools
   Key Functions:
-    . build_graph - nodes model, tools, redeem, callback, validate_menu, send_menu, status_button,
+    . build_graph - nodes model, tools, redeem, callback, validate_menu, send_menu,
       send_private_details and their routing (start, next_after_*)
     . ConversationActions.text_reply / menu / track_card / find_order / status / stop_card / private_send - the
       deterministic send seams, all through context.wa_client when set
@@ -46,7 +46,7 @@ from langgraph.prebuilt import ToolNode, ToolRuntime
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 from loguru import logger
-from pywa.types import Button
+from pywa.types import Button, Section, SectionList, SectionRow
 
 from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
 from restaurant_agent_runtime.rest_agent.agents.agent_harness import update_customer
@@ -108,6 +108,11 @@ If order_status returns several authorized orders, ask which order using the ret
 or modes. A correction such as "the collection" should reselect from the currently authorized orders. Use
 all_orders=true to reconsider a previous selection. If access is unavailable, say so briefly with send_options; the
 app attaches the order finder. Never infer access or reveal a code, address or private link. Do not offer to reorder or copy a basket.
+Never send or mention a payment link.
+For a Check status selection call order_status (all_orders=true unless a specific order number was selected).
+If no chat orders are returned, call send_menu_link without mentioning unpaid or unfinished checkouts. If one is
+returned, answer its status. If several are returned, call send_options with order_numbers containing their references
+and ask which order. Never offer a generic Check status button in response to a Check status selection.
 Use an action tool for the reply. On a new chat call send_welcome_message after any factual lookups needed to answer
 the opening question. Supply only the compact factual answer, without another greeting or updates disclosure.
 Use send_menu_link for a new-order menu or shopping location. Supply town only when the customer explicitly states
@@ -117,8 +122,11 @@ never ask the customer to pick a restaurant in chat or claim that a menu button 
 Never put URLs, credentials, or verification codes into conversational answers.
 For an explicit request to stop updates use confirm_stop. Do not stop for a timing question or a negated request.
 For stale-thread requests call capture_marketing_consent if ask_for_consent is true, else terminate_conversation.
-Only call lifecycle tools on a stale-thread request. Order events and payment receipts provide facts. On an
-order-event turn call update_customer once with the supplied wording unchanged, then end the turn.
+Only call lifecycle tools on a stale-thread request. Unpaid awaiting_payment checkouts are not chat orders: never
+bring them up. Order events and payment receipts provide facts. On an order-event turn
+call update_customer once with the supplied wording unchanged, then end the turn. For a chat starting from a paid
+order, instead greet once by name if known, acknowledge the payment and state the current status from the update;
+never call it confirmed or accepted before the restaurant accepts it, and do not repeat a receipt's full list.
 Call update_customer only when a system message in this exact turn supplies the order event, never in response to a
 customer's own message, and never by reusing an earlier order event still visible in the conversation.
 The customer may supply a postcode separately; an eligibility tool receives it without a model argument.
@@ -281,6 +289,8 @@ class RunContext:
         return self.sender
 
     offer_finder: bool = False  # set for this turn when order_status found no access; text_reply offers Find order
+    status_orders: list[dict] = field(default_factory=list, repr=False)
+    status_checked: bool = False
 
 
 # Typed so LangChain's tool-input validation knows the context type: an untyped ToolRuntime declares context as None,
@@ -295,7 +305,7 @@ def order_record(order_number: str, milestone: dict, version: int = 0,
         "order_number": order_number, "milestone": milestone, "version": version,
         "subscription_id": subscription_id,
         "flags": {
-            "open": state not in TERMINAL, "collection": bool(milestone.get("collection")),
+            "open": bool(state) and state != "awaiting_payment" and state not in TERMINAL, "collection": bool(milestone.get("collection")),
             "rider_assigned": state in progress.HANDOVER_STATES, "rider_changed": bool(milestone.get("rider_changed")),
             "on_its_way": state == "on_its_way", "ready_for_collection": state == "ready_for_collection",
         },
@@ -303,21 +313,24 @@ def order_record(order_number: str, milestone: dict, version: int = 0,
 
 
 def retain_orders(orders: dict[str, LinkedOrder]) -> bool:
-    return any(order["flags"]["open"] for order in orders.values())
+    return any(order["flags"]["open"] and order.get("milestone", {}).get("state") != "awaiting_payment"
+               for order in orders.values())
 
 
 def in_progress(state: AgentState) -> bool:
     """Owner decision: an order is in progress while the checkpoint retains the thread (no extra DB read)."""
-    return state.get("retain_thread") is True
+    orders = state.get("linked_orders") or {}
+    return state.get("retain_thread") is True and (not orders or retain_orders(orders))
 
 
 def open_order(state: AgentState) -> LinkedOrder | None:
     """The selected open order, else the first open linked order."""
     orders = state.get("linked_orders") or {}
     selected = orders.get(state.get("selected_order") or "")
-    if selected and selected["flags"]["open"]:
+    if selected and selected["flags"]["open"] and selected.get("milestone", {}).get("state") != "awaiting_payment":
         return selected
-    return next((order for order in orders.values() if order["flags"]["open"]), None)
+    return next((order for order in orders.values() if order["flags"]["open"]
+                 and order.get("milestone", {}).get("state") != "awaiting_payment"), None)
 
 
 def tracked_order(state: AgentState) -> str | None:
@@ -368,6 +381,15 @@ class ConversationActions:
         """Seam 1: while an order is in progress, never Open menu. After the payment receipt (reply_to_msg_id) the
         reply is plain text quoting it, since WhatsApp shows no quote on a URL card and the receipt carries Track
         order (Q6); before it, Track order when the page is known, else Check status."""
+        if context.check_status:
+            if context.status_checked and len(context.status_orders) > 1:
+                await self.status_choices(context, text, context.status_orders)
+                return {}
+            if context.status_checked and not context.status_orders and not in_progress(state):
+                return await self.menu(context, state)
+            await (context.wa_client or self.wa).send_message(
+                to=context.sender, text=text, reply_to_message_id=quote_for(state, context.check_order or state.get("selected_order")))
+            return {}
         if in_progress(state) and state.get("reply_to_msg_id"):
             # The quote is only for the order this reply concerns; with no single open order the reply is unquoted.
             order = tracked_order(state) if state.get("linked_orders") else state.get("order_number")
@@ -390,6 +412,22 @@ class ConversationActions:
             await self.find_order(context, text)  # after a no-access status: Find order instead of Open menu
             return {}
         return {"menu_open_card": await self.menu_buttons(context, text, "open_menu")}
+
+    async def status_choices(self, context: RunContext, text: str, orders: list[dict]) -> None:
+        """Send up to ten authorized order references, as reply buttons or a list."""
+        numbers = list(dict.fromkeys(order.get("order_number", "") for order in orders))
+        numbers = [number for number in numbers if re.fullmatch(r"[A-Z0-9]{4}-[A-Z0-9]{4}-[0-9]{2}", number)][:10]
+        if not numbers:
+            raise ValueError("No valid order references")
+        def payload(number):
+            return button_payload("/OrdeloCheckStatus", order_number=number)
+        if len(numbers) <= 3:
+            choices = [Button(title=number, callback_data=payload(number)) for number in numbers]
+        else:
+            choices = SectionList(button_title="Choose order", sections=[Section(
+                title="Orders", rows=[SectionRow(title=number, callback_data=payload(number)) for number in numbers])])
+        await (context.wa_client or self.wa).send_message(to=context.sender, text=text, buttons=choices,
+                                                         reply_to_message_id=None)
 
     async def track_card(self, context: RunContext, url: str, text: str) -> None:
         await send_url_card(context.wa_client or self.wa, to=context.sender, url=url, body=text, title=progress.TRACK_BUTTON)
@@ -569,7 +607,10 @@ def _tools(actions: ConversationActions) -> list:
         result, updates = await actions.status(runtime.context, runtime.state,
                                                order_number.strip().upper() if order_number else None,
                                                all_orders=all_orders)
-        runtime.context.offer_finder = result.get("message") == progress.NO_ACCESS
+        runtime.context.offer_finder = result.get("message") == progress.NO_ACCESS and not runtime.context.check_status
+        if runtime.context.check_status:
+            runtime.context.status_checked = True
+            runtime.context.status_orders = result.get("orders") or []
         return Command(update={**updates, "messages": [
             ToolMessage(json.dumps(result), tool_call_id=runtime.tool_call_id),
         ]})
@@ -605,13 +646,20 @@ def _tools(actions: ConversationActions) -> list:
         return Command(update={**updates, "messages": [ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id)]})
 
     @tool
-    async def send_options(runtime: Rt, text: str, options: list[Literal["Open menu", "Check status"]] | None = None
-                           ) -> Command:
+    async def send_options(runtime: Rt, text: str, options: list[Literal["Open menu", "Check status"]] | None = None,
+                           order_numbers: list[str] | None = None) -> Command:
         """Send a factual answer or clarifying question, with Open menu by default or Check status for order follow-up.
         While an order is in progress the app attaches Track order or Check status instead; Open menu is never sent.
-        After order_status finds no access the app attaches Find order instead of Open menu."""
-        updates = await actions.text_reply(runtime.context, runtime.state, text,
-                                           check_status="Check status" in (options or []))
+        After order_status finds no access the app attaches Find order instead of Open menu.
+        For status disambiguation pass all returned order_numbers; the app sends per-order choices."""
+        if runtime.context.check_status and runtime.context.status_checked and len(runtime.context.status_orders) > 1:
+            await actions.status_choices(runtime.context, text, runtime.context.status_orders)
+            updates = {}
+        elif runtime.context.check_status and runtime.context.status_checked and not runtime.context.status_orders:
+            updates = await actions.menu(runtime.context, runtime.state)
+        else:
+            updates = await actions.text_reply(runtime.context, runtime.state, text,
+                                               check_status="Check status" in (options or []))
         return Command(update={**updates, "messages": [ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id)]})
 
     @tool
@@ -774,11 +822,20 @@ def build_graph(actions: ConversationActions):
         elif context.stale:
             name = "capture_marketing_consent" if state.get("ask_for_consent") else "terminate_conversation"
             extra += f" This is a stale-thread request. Call {name}."
-        elif not state.get("welcomed"):
+        elif not state.get("welcomed") and not context.check_status:
             extra += " This chat still needs its welcome."
+        if context.check_status:
+            extra += (" This is a Check status selection: call order_status "
+                      + (f"for {context.check_order}." if context.check_order else "with all_orders=true."))
         if context.event:
             extra += " This is an order event: call update_customer once, then end this turn."
-        elif not context.stale and not context.stop_scope and in_progress(state) and isinstance(
+            if context.event.get("order_started"):
+                extra += (" This chat starts from a paid order: greet once by name if known, acknowledge the payment, state the current"
+                          " status without calling it confirmed or accepted before the restaurant accepts it,"
+                          " and do not repeat a receipt's full list.")
+                if name := messages.display_name(state.get("wa_name")):
+                    extra += f" Customer display name: {json.dumps(name, ensure_ascii=False)}."
+        elif not context.check_status and not context.stale and not context.stop_scope and in_progress(state) and isinstance(
                 (state.get("messages") or [None])[-1], HumanMessage):
             # The model often answers order questions from earlier chat text (an old scheduled pickup time) instead of
             # calling order_status, so the first model step of a customer turn gets fresh facts. Read only: the
@@ -825,6 +882,12 @@ def build_graph(actions: ConversationActions):
         bare_greeting = not state.get("welcomed") and isinstance(latest, str) and GREETING_ONLY.fullmatch(latest.strip())
         if not context.event:
             calls = [call for call in calls if call["name"] != "update_customer"]  # event turns only
+        if context.check_status and not context.status_checked:
+            # A button selection always starts with a fresh, correctly scoped status lookup.
+            status_call = next((call for call in calls if call["name"] == "order_status"), None)
+            args = {"order_number": context.check_order} if context.check_order else {"all_orders": True}
+            calls = [{"name": "order_status", "args": args,
+                      "id": status_call["id"] if status_call else f"status-{secrets.token_hex(6)}", "type": "tool_call"}]
         if context.event:
             calls = [call for call in calls if call["name"] == "update_customer"][:1]
             if not calls:
@@ -843,7 +906,7 @@ def build_graph(actions: ConversationActions):
         elif any(call["name"] in READ_ONLY_TOOLS for call in calls):
             pass  # every call stays in the message; the tools node runs the reads and defers the mutating calls
         else:
-            welcomed = bool(state.get("welcomed"))
+            welcomed = bool(state.get("welcomed")) or context.check_status
             kept = [call for call in calls if (call["name"] == "send_welcome_message") != welcomed]
             # One call runs; an action (save, escalation) wins over a turn-ending reply, so the reply comes next step
             # from the action's real result instead of ending the turn with the action dropped (branch review H1).
@@ -861,7 +924,7 @@ def build_graph(actions: ConversationActions):
         if calls != response.tool_calls:
             # Rebuild the assistant message so provider-native tool metadata cannot retain removed calls.
             response = AIMessage(content=response.content, tool_calls=calls)
-        if not calls and not context.event and not context.stale and state.get("welcomed") and isinstance(response.content, str):
+        if not calls and not context.event and not context.stale and (state.get("welcomed") or context.check_status) and isinstance(response.content, str):
             if response.content.strip():
                 updates = await actions.text_reply(context, state, response.content)
                 return {**updates, "messages": [response]}
@@ -1029,35 +1092,6 @@ def build_graph(actions: ConversationActions):
                 return {}  # the model still owns the first welcome
         return await actions.menu(context, state, picker=context.menu_intent == "browse_towns")
 
-    async def status_button(state: AgentState, runtime: Runtime[RunContext]) -> dict:
-        context = runtime.context
-        result, updates = await actions.status(context, state, context.check_order, all_orders=True)
-        orders = result.get("orders") or []
-        if len(orders) == 1:
-            text = orders[0]["progress"]
-            # A requested status reply: plain text quoting the receipt, else Track order when the page is known.
-            if in_progress(state) and state.get("reply_to_msg_id"):
-                await (context.wa_client or actions.wa).send_message(
-                    to=context.sender, text=text, **_quote(state, orders[0]["order_number"]))
-                return updates
-            if url := (state.get("order_pages") or {}).get(orders[0]["order_number"]):
-                await actions.track_card(context, url, text)
-                return updates
-            if not in_progress(state):
-                await (context.wa_client or actions.wa).send_message(to=context.sender, text=text)
-                return updates
-        elif orders:
-            choices = []
-            for order in orders:
-                labels = [order.get("mode"), (order.get("timing") or {}).get("placed_at")]
-                details = ", ".join(filter(None, labels))
-                choices.append(f"{order['order_number']} ({details})" if details else order["order_number"])
-            text = "Which order do you mean? " + ", ".join(choices)
-        else:
-            await actions.find_order(context, progress.NO_ACCESS)  # no access: the Find order card, never Open menu
-            return updates
-        return {**updates, **await actions.text_reply(context, state, text)}
-
     async def release(state: AgentState, runtime: Runtime[RunContext]) -> dict:
         await actions.private_send(runtime.context, state)
         return {}
@@ -1071,7 +1105,7 @@ def build_graph(actions: ConversationActions):
         if context.callback and context.callback.action in {"/OrdeloStop", "/OrdeloSelectConsent"}:
             return "callback"
         if context.check_status:
-            return "status_button"
+            return "model"
         if context.menu_callback or (context.pin is not None and not context.stop_scope and not context.token_kind):
             return "validate_menu"
         if context.menu_intent and _state.get("welcomed") and not context.stop_scope and not context.token_kind:
@@ -1139,10 +1173,9 @@ def build_graph(actions: ConversationActions):
     graph.add_node("callback", choice)
     graph.add_node("validate_menu", validate_menu)
     graph.add_node("send_menu", send_menu)
-    graph.add_node("status_button", status_button)
     graph.add_node("send_private_details", release)
     graph.add_conditional_edges(START, start, [
-        "model", "redeem", "callback", "send_private_details", "status_button", "validate_menu", "send_menu",
+        "model", "redeem", "callback", "send_private_details", "validate_menu", "send_menu",
     ])
     graph.add_conditional_edges(
         "validate_menu", next_after_menu_validation, ["send_menu", END],
@@ -1153,6 +1186,5 @@ def build_graph(actions: ConversationActions):
     graph.add_edge("record", END)
     graph.add_edge("callback", END)
     graph.add_conditional_edges("send_menu", next_after_menu, ["model", END])
-    graph.add_edge("status_button", END)
     graph.add_edge("send_private_details", END)
     return graph
