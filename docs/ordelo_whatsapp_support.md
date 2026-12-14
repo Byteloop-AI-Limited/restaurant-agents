@@ -70,7 +70,33 @@ not a delivery instruction.
 - `no_access`: use the order finder. On `invalid` or an error, say it could
   not be saved, offer the restaurant contact if available and do not retry.
 
-For either tool, an explicit order must already be linked to the chat. If
+`share_rider_location` (14 Dec 2026) calls `ordelo_wa_rider_location_request`
+for every question about where the rider or the food is now, on a delivery
+order after pickup. The model must not answer from earlier replies. Before
+pickup it answers from the order facts without calling the tool, and if
+`long_since_pickup` is true it escalates `late_delivery` instead. OrdeloAgent
+decides in SQL (`wa_location_demand`), with the same 5-minute reuse and
+cooldown as the restaurant agents plus a cap of 2 rider prompts per dispatch
+for the chat.
+
+- `pin_sent`: the WhatsApp location pin (quoting the order's receipt) is
+  already in the chat. Kind `rider` is labelled "Rider's location at HH:MM",
+  kind `pickup` "Collected from the restaurant at HH:MM". Never say the rider
+  was asked, and never say "tracking" or "live".
+- `prompt`: the only result that may be reported as "I've asked your rider".
+  `waiting`: already asked; the pin will be sent here when they share it.
+- `limit_reached`: the rider was asked twice. The last pin is re-shared when
+  one exists, and the assistant offers support (escalate on yes).
+- `not_picked_up`: answer from the order facts. `not_inflight`, `no_access`,
+  `not_delivery`, `invalid` or an error: say a location can't be shared just now.
+
+A pin that arrives later reaches `POST /rider-location-wake`
+(`X-Ordelo-Location`). The peer claims the ticket once, sends the pin, adds a
+thread note (`rider_pins`, shown as `last_rider_pin_at` in the fresh order
+facts) and finishes the ticket. A failed send is not repeated. Operations:
+OrdeloAgent `docs/ordelo-wa-operations.md` section 14.
+
+For all three tools, an explicit order must already be linked to the chat. If
 omitted, the peer tries the linked selection, then the sole open order. Only
 escalation can proceed without an order. OrdeloAgent checks access again in SQL.
 

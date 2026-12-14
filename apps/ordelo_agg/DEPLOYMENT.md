@@ -151,6 +151,17 @@ Confirm the database's existing `ORDELO_APP_URL` points to that deployment.
 An RPC success does not prove the alert or instruction reached its recipient.
 See the [support flow](../../docs/ordelo_whatsapp_support.md).
 
+### Rider location (14 Dec 2026)
+
+Apply [`rider_location/wa_location.sql`](../../../OrdeloAgent/ordelo_datamodels/rider_location/wa_location.sql)
+(the `ordelo_wa` requester and `wa_location_demand`) and
+[`rider_location/ordelo_wa_rider_location.sql`](../../../OrdeloAgent/ordelo_datamodels/rider_location/ordelo_wa_rider_location.sql),
+then deploy OrdeloAgent (`/customer-support/rider-location`, the wake on
+fulfilment and the sweep re-wake), then the peer. The peer adds
+`POST /rider-location-wake` (header `X-Ordelo-Location: <ticket uuid>`, 204,
+processed in the background); OrdeloAgent reaches it through
+`ORDELO_WA_APP_URL`. Applied to live on 14 Dec 2026.
+
 ## Planned coordinated release
 
 ### Storefront discovery
