@@ -154,3 +154,18 @@ async def test_customer_turn_with_an_open_order_gets_fresh_facts_without_calling
     system = next(m for m in model.inputs[-1] if isinstance(m, SystemMessage)).content
     assert "Fresh order facts for this turn" in system and "rider_picked_up_at" in system
     assert _json.dumps(ORDER)[1:-1] in system
+    # Live 14 Dec: the model copied earlier "too late" replies instead of calling the tool; the reminder sits AFTER the
+    # history (the last model input), where it outweighs them.
+    from ordelo_wa_agent.graph import FRESH_TURN_REMINDER
+    last = model.inputs[-1][-1]
+    assert isinstance(last, SystemMessage) and last.content == FRESH_TURN_REMINDER
+
+
+async def test_turn_without_an_open_order_gets_no_reminder():
+    from langchain_core.messages import SystemMessage
+    from test_app import FakeModel, build, call, deliver
+    from ordelo_wa_agent.graph import FRESH_TURN_REMINDER
+    model = FakeModel(call("send_welcome_message"))
+    app, wa = build(model=model)
+    await deliver(app, wa, "Hi")
+    assert not any(isinstance(m, SystemMessage) and m.content == FRESH_TURN_REMINDER for m in model.inputs[-1])

@@ -61,7 +61,9 @@ not a delivery instruction.
 - `saved`: confirm the update, or say the rider will see it when assigned if
   there is no rider yet. Do not say it has been delivered or seen.
 - `too_late`: say the note can no longer be changed here and give the
-  restaurant contact if available. `unclear`: offer to pass it to support
+  restaurant contact if available. This happens only once the order is
+  delivered or finished: an order on its way after pickup can still be
+  updated (owner decision, 14 Dec 2026). `unclear`: offer to pass it to support
   and wait for agreement before escalating.
 - `not_delivery`: use the order's own collection status when returned and
   offer the restaurant phone if available. Do not invent a status.

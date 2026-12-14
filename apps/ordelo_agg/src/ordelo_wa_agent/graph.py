@@ -167,7 +167,9 @@ receipt's Track order, then its help section; do not try again or escalate a fai
 find that order here and use the order finder. Never mention riders for collection orders.
 Delivery instructions: when the customer gives instructions for the rider about a delivery order (gate code, which door,
 where to leave the food, call on arrival), call update_delivery_instructions once with their wording and the order
-reference; no confirmation is needed. Each call replaces the earlier instructions, so when they add to instructions
+reference; no confirmation is needed. Call it for EVERY new instruction, even when an earlier reply in this chat said it
+was too late or could not be passed on: the rules and the order change, and only the tool's result decides. Never answer an
+instruction from earlier replies. Each call replaces the earlier instructions, so when they add to instructions
 saved earlier in this chat, send both together (for example "Leave it in the blue porch box; knock, don't ring"),
 unless they say the new one replaces the old. A real new or different address is NOT an instruction: use
 escalate_to_overwatch with address_change and never update_delivery_instructions. Reply from the result only.
@@ -176,8 +178,8 @@ background; never say they were sent or delivered). saved with
 rider_assigned false: "I've saved them; your rider will see them when they're assigned." Never say the rider has read
 or seen them: that is only confirmed later by a separate message. unclear: say you cannot safely change the note on
 this order and offer to pass it to our support team; only if they agree call escalate_to_overwatch (address_change or
-other). too_late: the instructions can no longer be changed here (the order is collected, finished or cancelled; do not
-say a rider has it unless the facts show it is on its way); give the restaurant_contact
+other). too_late: the instructions can no longer be changed here (the order is delivered, finished or cancelled; an order on
+its way can still be updated, so never say it is too late because the rider has picked it up); give the restaurant_contact
 phone from the fresh order facts. not_delivery: reply with collection_status word for word (when present) and offer the restaurant_contact phone if
 they want to tell the restaurant something; nothing else about riders or the order's state. no_access: say
 you cannot find that order here and use the order finder. invalid or error: say you couldn't save them just now and
@@ -697,6 +699,12 @@ DEFERRED = "Not run: another tool ran in this step. Re-issue this call next step
 # Mutating tools that end the turn (they answer NO_RESPONSE). When a step holds one of these and another mutating
 # call, the other call runs first and the reply is deferred, so the reply always follows the action's real result
 # (branch review 12 Dec: send_options + update_delivery_instructions could send and end the turn unsaved).
+FRESH_TURN_REMINDER = (
+    "Answer the customer's latest message from the rules and the fresh order facts, not from earlier assistant replies, "
+    "which may be out of date or wrong. If it needs a tool (for example a rider instruction needs "
+    "update_delivery_instructions), call the tool; never repeat an earlier refusal."
+)
+
 TURN_ENDING_TOOLS = frozenset({
     "send_welcome_message", "send_menu_link", "send_options", "confirm_stop", "capture_marketing_consent",
     "terminate_conversation",
@@ -724,6 +732,7 @@ def build_graph(actions: ConversationActions):
             return {}  # one lifecycle attempt per stale run; a refused or failed tool never loops
         local = context.now.astimezone(ZoneInfo("Europe/London"))
         extra = f" London turn time is {local.isoformat()} ({local.tzname()})."
+        trail: list = []  # a reminder AFTER the history, where it outweighs repeated earlier replies
         if context.stop_scope:
             extra += " This is an opt-out request. Call confirm_stop now."
         elif context.stale:
@@ -746,6 +755,10 @@ def build_graph(actions: ConversationActions):
             if isinstance(fresh, dict) and fresh.get("orders"):
                 extra += (" Fresh order facts for this turn (authoritative; earlier chat messages, including times, may be"
                           f" out of date): {json.dumps(fresh, ensure_ascii=False)[:4000]}")
+            # With an open order the model copies its own earlier replies (live 14 Dec: four identical "too late"
+            # answers after the rule changed, no tool call). In the system prompt this rule lost to that history;
+            # after the latest message it holds (offline replay of that chat: 0/6 -> 6/6 tool calls).
+            trail = [SystemMessage(content=FRESH_TURN_REMINDER)]
         # Checkpoints retain ordered messages, but only a bounded recent window is passed to the model.
         history = state.get("messages", [])[-40:]
         while history and isinstance(history[0], ToolMessage):
@@ -762,7 +775,7 @@ def build_graph(actions: ConversationActions):
                 raise RuntimeError("No conversation model configured")
             model_for_turn = actions.model.bind_tools([event_tool] if context.event else tools)
             response = await asyncio.wait_for(model_for_turn.ainvoke(
-                [SystemMessage(content=PROMPT + extra), *history]), MODEL_TIMEOUT)
+                [SystemMessage(content=PROMPT + extra), *history, *trail]), MODEL_TIMEOUT)
         except Exception as exc:
             logger.warning("ordelo_wa: model failed error_type={}", type(exc).__name__)
             if context.stop_scope:
