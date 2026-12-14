@@ -921,12 +921,13 @@ def build_graph(actions: ConversationActions):
             return {}
         result = await actions.threads.consent(context.sender, token_hash(data.token), context.callback_context)
         result = result if isinstance(result, dict) else {}
-        text = {"yes": YES_ACK, "no": NO_ACK}.get(result.get("result"), EXPIRED)
-        updates = await actions.text_reply(context, state, text)
-        if result.get("result") in {"yes", "no"}:
-            updates.update(ask_for_consent=False, consent_prompt_until=0,
-                           messages=[SystemMessage(content="Marketing choice processed.")])
-        return updates
+        acknowledgement = {"yes": YES_ACK, "no": NO_ACK}.get(result.get("result"))
+        if acknowledgement is None:
+            return await actions.text_reply(context, state, EXPIRED)
+        # Recording the choice also closes the thread, so send a plain acknowledgement.
+        await (context.wa_client or actions.wa).send_message(to=context.sender, text=acknowledgement)
+        return {"ask_for_consent": False, "consent_prompt_until": 0,
+                "messages": [SystemMessage(content="Marketing choice processed.")]}
 
     async def validate_menu(state: AgentState, runtime: Runtime[RunContext]) -> dict:
         context = runtime.context
