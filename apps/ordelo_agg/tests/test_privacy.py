@@ -147,3 +147,10 @@ async def test_untrusted_or_non_origin_config_never_becomes_a_policy_link():
     app, wa = build(db=db, model=FakeModel())
     await deliver(app, wa, "What cookies do you use?")
     assert "evil.test" not in wa.sent[-1]["text"] and "privacy@byteloop.ai" in wa.sent[-1]["text"]
+
+
+def test_prompt_lists_public_policy_links():
+    from ordelo_wa_agent.graph import PROMPT
+    for path in ("/cookies", "/privacy", "/privacy#saved-delivery-details", "/privacy#offers-and-marketing",
+                 "/privacy#ai-and-whatsapp"):
+        assert f"https://restaurant.ordelo.app{path}\n" in PROMPT
