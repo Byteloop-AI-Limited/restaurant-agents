@@ -51,7 +51,7 @@ from pywa.types import Button, Section, SectionList, SectionRow
 from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
 from restaurant_agent_runtime.rest_agent.agents.agent_harness import update_customer
 
-from ordelo_wa_agent import messages, progress
+from ordelo_wa_agent import messages, privacy, progress
 from ordelo_wa_agent.consent import ConsentIssuer, EXPIRED, NO_ACK, YES_ACK, token_hash
 from ordelo_wa_agent.discovery import DiscoveryChoice
 from ordelo_wa_agent.menu_navigation import (
@@ -120,6 +120,14 @@ or chooses a shopping location. A question about a branch, town, or old order by
 Named restaurants can be discussed using verified facts. All shopping buttons open the relevant town or picker;
 never ask the customer to pick a restaurant in chat or claim that a menu button opens a particular branch.
 Never put URLs, credentials, or verification codes into conversational answers.
+Privacy: Ordelo uses cookies and similar storage for basket, checkout and secure order status. A customer can choose
+at an eligible checkout to remember, replace or forget a saved delivery address; forgetting it does not erase past
+order records. Public offers are separate from the WhatsApp marketing choice. You are an AI assistant using a large
+language model, customer messages, recent conversation and relevant context, sometimes including order information.
+For access, correction or deletion requests, or unknown retention, training, sharing or settings, direct customers to
+privacy@byteloop.ai. Do not guess those details, look up personal information for general policy questions, or include
+addresses, private order links, credentials or codes in privacy answers. The app alone selects public policy links;
+never generate a link yourself. An informational opt-out question is not an instruction to stop messages.
 For an explicit request to stop updates use confirm_stop. Do not stop for a timing question or a negated request.
 For stale-thread requests call capture_marketing_consent if ask_for_consent is true, else terminate_conversation.
 Only call lifecycle tools on a stale-thread request. Unpaid awaiting_payment checkouts are not chat orders: never
@@ -291,6 +299,8 @@ class RunContext:
     offer_finder: bool = False  # set for this turn when order_status found no access; text_reply offers Find order
     status_orders: list[dict] = field(default_factory=list, repr=False)
     status_checked: bool = False
+    privacy_answer: str = field(default="", repr=False)
+    privacy_only: bool = False
 
 
 # Typed so LangChain's tool-input validation knows the context type: an untyped ToolRuntime declares context as None,
@@ -381,6 +391,13 @@ class ConversationActions:
         """Seam 1: while an order is in progress, never Open menu. After the payment receipt (reply_to_msg_id) the
         reply is plain text quoting it, since WhatsApp shows no quote on a URL card and the receipt carries Track
         order (Q6); before it, Track order when the page is known, else Check status."""
+        if context.privacy_only and in_progress(state):
+            # Do not quote a receipt or attach a private order URL to a general policy answer.
+            await (context.wa_client or self.wa).send_message(
+                to=context.sender, text=text,
+                buttons=[Button(title="Check status", callback_data=button_payload("/OrdeloOption", label="Check status"))],
+            )
+            return {}
         if context.check_status:
             if context.status_checked and len(context.status_orders) > 1:
                 await self.status_choices(context, text, context.status_orders)
@@ -626,6 +643,8 @@ def _tools(actions: ConversationActions) -> list:
         if isinstance(content, str) and GREETING_ONLY.fullmatch(content.strip()):
             open_menu, answer, town = False, "", None
         context, state = runtime.context, runtime.state
+        if context.privacy_answer:
+            answer = "\n\n".join(filter(None, (privacy.without_urls(answer), context.privacy_answer)))
         active_order = in_progress(state)
         menu_requested = bool(open_menu or context.menu_intent or town)
         paragraphs = [f"{greeting} {messages.WELCOME_INTRO}",
@@ -658,6 +677,8 @@ def _tools(actions: ConversationActions) -> list:
         While an order is in progress the app attaches Track order or Check status instead; Open menu is never sent.
         After order_status finds no access the app attaches Find order instead of Open menu.
         For status disambiguation pass all returned order_numbers; the app sends per-order choices."""
+        if runtime.context.privacy_answer:
+            text = "\n\n".join(filter(None, (privacy.without_urls(text), runtime.context.privacy_answer)))
         if runtime.context.check_status and runtime.context.status_checked and len(runtime.context.status_orders) > 1:
             await actions.status_choices(runtime.context, text, runtime.context.status_orders)
             updates = {}
@@ -762,7 +783,7 @@ def customer_input(text: str, *, pin=None) -> tuple[str, dict]:
     stop_scope = None
     if text.strip().casefold().strip(".!?") == "stop":
         stop_scope = "all"
-    elif STOP_REQUEST.search(text) and not re.search(
+    elif STOP_REQUEST.search(text) and not privacy.informational(text) and not re.search(
         r"\b(?:don['’]t|do not|never)\s+(?:stop|cancel|turn off|disable|unsubscribe)\b", text, re.I,
     ):
         stop_scope = "order"
@@ -818,11 +839,31 @@ def build_graph(actions: ConversationActions):
 
     async def model(state: AgentState, runtime: Runtime[RunContext]) -> dict:
         context = runtime.context
+        latest_human = next((m.content for m in reversed(state.get("messages") or []) if isinstance(m, HumanMessage)), "")
+        last = (state.get("messages") or [None])[-1]
+        if (isinstance(last, HumanMessage) and isinstance(latest_human, str) and not context.event
+                and not context.stale and not context.stop_scope and not context.callback and not context.check_status):
+            selected = privacy.topics(latest_human)
+            if selected:
+                context.privacy_answer = await privacy.answer(actions.storefront, selected)
+                if not privacy.asks_status(latest_human):
+                    context.privacy_only = True
+                    name = "send_options" if state.get("welcomed") else "send_welcome_message"
+                    args = {"text": ""} if state.get("welcomed") else {}
+                    return {"messages": [AIMessage(content="", tool_calls=[
+                        {"name": name, "args": args, "id": f"privacy-{secrets.token_hex(6)}", "type": "tool_call"},
+                    ])]}
+                return {"messages": [AIMessage(content="", tool_calls=[
+                    {"name": "order_status", "args": {"all_orders": True},
+                     "id": f"status-{secrets.token_hex(6)}", "type": "tool_call"},
+                ])]}
         if context.stale and isinstance((state.get("messages") or [None])[-1], ToolMessage):
             return {}  # one lifecycle attempt per stale run; a refused or failed tool never loops
         local = context.now.astimezone(ZoneInfo("Europe/London"))
         extra = f" London turn time is {local.isoformat()} ({local.tzname()})."
         trail: list = []  # a reminder AFTER the history, where it outweighs repeated earlier replies
+        if context.privacy_answer:
+            extra += " Answer the order status only; the app will attach the separate privacy answer."
         if context.stop_scope:
             extra += " This is an opt-out request. Call confirm_stop now."
         elif context.stale:
@@ -932,7 +973,9 @@ def build_graph(actions: ConversationActions):
             response = AIMessage(content=response.content, tool_calls=calls)
         if not calls and not context.event and not context.stale and (state.get("welcomed") or context.check_status) and isinstance(response.content, str):
             if response.content.strip():
-                updates = await actions.text_reply(context, state, response.content)
+                content = privacy.without_urls(response.content) if context.privacy_answer else response.content
+                text = "\n\n".join(filter(None, (content, context.privacy_answer)))
+                updates = await actions.text_reply(context, state, text)
                 return {**updates, "messages": [response]}
         return {"messages": [response]}
 
