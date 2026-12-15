@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime
 from typing import Literal
@@ -91,6 +92,38 @@ class DiscoveryClient:
                    if wanted in {town.town_slug.casefold(), town.display_name.casefold()}]
         return matches[0] if len(matches) == 1 else None
 
+    @staticmethod
+    def _words(value: str) -> tuple[str, ...]:
+        """Lower-case words of a name: '&' reads as 'and', punctuation is dropped, and so is a leading 'the'."""
+        words = re.sub(r"[^a-z0-9]+", " ", value.casefold().replace("&", " and ")).split()
+        return tuple(words[1:] if words[:1] == ["the"] and len(words) > 1 else words)
+
+    @classmethod
+    def _match_restaurant(cls, branches: list, value: str, towns: list) -> list:
+        """Branches named by value, loosest rule last: exact code, slug, name or alias; the same words ignoring case,
+        punctuation and a leading 'the'; then every word of value appearing in one name or alias (so 'strikers' finds
+        'Strikers Sports Bar' and 'chai place' finds 'The Chai Place'). A town name the customer adds is ignored.
+        Several different branches from one rule are left to the caller to report as ambiguous."""
+        wanted = value.strip().casefold()
+
+        def labels(branch):
+            return (branch.rest_ref, branch.restaurant_slug, branch.display_name, *branch.aliases)
+
+        exact = [branch for branch in branches if wanted in {label.casefold() for label in labels(branch)}]
+        if exact:
+            return exact
+        town_words = {word for town in towns for word in cls._words(f"{town.town_slug} {town.display_name}")}
+        words = cls._words(value)
+        words = tuple(word for word in words if word not in town_words)  # only a town name: not a restaurant
+        if not words or len("".join(words)) < 3:
+            return []
+        same = [branch for branch in branches
+                if any(tuple(w for w in cls._words(label) if w not in town_words) == words for label in labels(branch))]
+        if same:
+            return same
+        return [branch for branch in branches
+                if any(set(words) <= set(cls._words(label)) for label in labels(branch))]
+
     async def _catalogue(self, client) -> Catalogue | dict:
         raw = await self._read(client, "GET", "/api/web/catalogue")
         return raw if "error" in raw else Catalogue.model_validate(raw)
@@ -123,10 +156,7 @@ class DiscoveryClient:
         if choice.operation == "restaurants_in_town":
             return {"restaurants": [branch.model_dump() for branch in branches]}
         if choice.rest_ref:
-            wanted = choice.rest_ref.strip().casefold()
-            branches = [branch for branch in branches if wanted in {
-                label.casefold() for label in (branch.rest_ref, branch.restaurant_slug, branch.display_name, *branch.aliases)
-            }]
+            branches = self._match_restaurant(branches, choice.rest_ref, catalogue.towns)
             if len(branches) != 1:
                 # A branch reference can appear more than once in the catalogue
                 # for different town pages. Keep name collisions across branches.

@@ -11,11 +11,27 @@ class LLMSettings(BaseSettings):
     openai_api_key: str = Field(..., alias="llm_openai_api_key")
     model_config = SettingsConfigDict(extra="allow")
 
+    # def _build_client(self, *, parallel_tool_calls: bool | None = None) -> ChatOpenAI:
+    #     model_kwargs = {}
+    #     if parallel_tool_calls is not None:
+    #         model_kwargs["parallel_tool_calls"] = parallel_tool_calls
+    #     return ChatOpenAI(
+    #         model="gpt-6-luna",
+    #         openai_api_key=self.openai_api_key,
+    #         # Luna requires reasoning_effort="none" for Chat Completions tool calls.
+    #         reasoning_effort="none",
+    #         use_responses_api=False,
+    #         max_tokens=None,
+    #         timeout=None,
+    #         max_retries=2,
+    #         model_kwargs=model_kwargs,
+    #     )
+
+    # Original builder using the configured llm_model.
     def _build_client(self, *, parallel_tool_calls: bool | None = None) -> ChatOpenAI:
         model_kwargs = {}
         if parallel_tool_calls is not None:
             model_kwargs["parallel_tool_calls"] = parallel_tool_calls
-
         return ChatOpenAI(
             model=self.model,
             openai_api_key=self.openai_api_key,
@@ -28,10 +44,7 @@ class LLMSettings(BaseSettings):
 
     @property
     def llm_client(self):
-        """
-        Returns a ChatOpenAI instance using the model and API key from settings,
-        with temperature=0, max_tokens=None, timeout=None, max_retries=2.
-        """
+        """Return a ChatOpenAI client using the configured API key."""
         return self._build_client()
 
     @property
