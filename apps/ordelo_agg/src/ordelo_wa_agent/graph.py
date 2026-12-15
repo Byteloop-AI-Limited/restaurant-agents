@@ -21,9 +21,11 @@
     . order_record, retain_orders, in_progress, open_order, tracked_order, button_payload
     . customer_input, build_graph, _tools
   Key Functions:
-    . build_graph - nodes model, tools, redeem, callback, validate_menu, send_menu,
+    . build_graph - nodes model, tools, redeem, callback, stop_request, validate_menu, send_menu,
       send_private_details and their routing (start, next_after_*)
-    . ConversationActions.text_reply / menu / track_card / find_order / status / stop_card / private_send - the
+    . stop_intent - deterministic opt-out classifier: marketing / order / all / clarify (no card, works without a model)
+    . ConversationActions.text_reply / menu / track_card / find_order / status / withdraw_marketing / stop_now /
+      clarify_stop / private_send - the
       deterministic send seams, all through context.wa_client when set
 """
 
@@ -73,10 +75,59 @@ NO_RESPONSE = "/DoNotRespond"
 MODEL_TIMEOUT = 20  # seconds; bounds every model call, so the order-event fallback (Q1) fires promptly
 WELCOME_SEED = "ordelo-welcome-seed"
 TERMINAL = {"delivered", "collected", "cancelled"}
-STOP_REQUEST = re.compile(
-    r"\b(?:unsubscribe|(?:stop|cancel|turn off|disable)\s+(?:my\s+|the\s+|order\s+)?updates|"
-    r"(?:stop|don't|do not|no more)\b.{0,45}\b(?:messag\w*|notifications?|marketing|updates))\b", re.I,
-)
+# Deterministic opt-out classification (works during a model outage). "stop_scope" on RunContext carries the intent:
+# marketing -> ordelo_wa_marketing_withdraw, order -> ordelo_wa_stop, all -> ordelo_wa_dual_stop, clarify -> no write.
+STOP_NEGATED = re.compile(
+    r"\b(?:don['’]t|do not|never|not|no need to)\s+(?:want\s+to\s+|need\s+to\s+)?"
+    r"(?:stop|cancel|turn off|disable|unsubscribe)\b", re.I)
+STOP_ALL_REQUEST = re.compile(
+    r"\b(?:stop|end)\s+(?:everything|all\s+(?:of\s+)?(?:(?:my|the|these|your)\s+)?"
+    r"(?:messages?|notifications?|communications?|texts?|whatsapps?))\b", re.I)
+STOP_MARKETING_REQUEST = re.compile(
+    r"\b(?:stop|quit|no more|unsubscribe|opt\s+out|(?:don['’]t|do not|never)\s+(?:want|send|message|text|contact))\b"
+    r".{0,40}\b(?:offers?|marketing|promotions?|promotional|promos?|newsletters?)\b", re.I)
+STOP_ORDER_REQUEST = re.compile(
+    r"\b(?:(?:stop|cancel|turn off|disable|unsubscribe\s+(?:from|to))\s+(?:my\s+|the\s+)?(?:order\s+)?"
+    r"(?:updates|notifications?)|no more (?:order\s+)?updates)\b", re.I)
+STOP_AMBIGUOUS_REQUEST = re.compile(
+    r"\b(?:stop|don't|do not|no more)\b.{0,45}\b(?:messag\w*|notifications?|updates)\b|\bunsubscribe\b", re.I)
+# A short reply to STOP_CLARIFY, matched only as the whole message and only right after the clarification, so the
+# choice works without the model (retire-stop-plan.md 2: withdrawal must work during a model outage).
+CLARIFY_ANSWERS = {
+    "marketing": re.compile(r"(?:just |only )?(?:stop )?(?:the )?(?:ordelo )?(?:offers?|marketing|promotions?|promos?)"
+                            r"(?: from ordelo)?(?: only)?(?: please)?", re.I),
+    "order": re.compile(r"(?:just |only )?(?:stop )?(?:my |the )?(?:order )?updates(?: for (?:my|the) order)?(?: only)?"
+                        r"(?: please)?", re.I),
+    "all": re.compile(r"(?:stop )?(?:all|everything|all of (?:it|them)|all messages|both)(?: please)?", re.I),
+}
+
+
+def stop_intent(text: str) -> Literal["marketing", "order", "all", "clarify"] | None:
+    """Classify an opt-out request from the customer's words alone. A bare STOP and any unclear scope is
+    "clarify": no card and no write, only a plain-language question."""
+    if text.strip().casefold().strip(".!?") in {"stop", "unsubscribe"}:
+        return "clarify"
+    if STOP_NEGATED.search(text):
+        return None
+    if STOP_ALL_REQUEST.search(text):
+        return "all"
+    if STOP_MARKETING_REQUEST.search(text):
+        return "marketing"
+    if STOP_ORDER_REQUEST.search(text):
+        return "order"
+    return "clarify" if STOP_AMBIGUOUS_REQUEST.search(text) else None
+
+
+def clarify_answer(messages: list) -> Literal["marketing", "order", "all"] | None:
+    """The scope a customer chose in reply to STOP_CLARIFY: the latest message must be theirs and the one before it
+    the clarification note stop_request records. Anything else is left to the model."""
+    if len(messages) < 2 or not isinstance(messages[-1], HumanMessage):
+        return None
+    note = messages[-2]
+    if not isinstance(note, SystemMessage) or note.content != f"Already sent to the customer: {progress.STOP_CLARIFY}":
+        return None
+    text = str(messages[-1].content).strip().strip(".!? ")
+    return next((scope for scope, pattern in CLARIFY_ANSWERS.items() if pattern.fullmatch(text)), None)
 TOKEN = re.compile(r"\bORDELO-(INV|ME)-([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])", re.I)
 TOKEN_MARKER = re.compile(r"\bORDELO-(?:INV|ME)-\S*", re.I)
 GREETING_ONLY = re.compile(r"^(?:(?:hi+|hey+|hello|hiya|good (?:morning|afternoon|evening))"
@@ -135,7 +186,12 @@ Saved delivery details: https://restaurant.ordelo.app/privacy#saved-delivery-det
 Offers and marketing: https://restaurant.ordelo.app/privacy#offers-and-marketing
 AI and WhatsApp: https://restaurant.ordelo.app/privacy#ai-and-whatsapp
 An informational opt-out question is not an instruction to stop messages.
-For an explicit request to stop updates use confirm_stop. Do not stop for a timing question or a negated request.
+For an explicit request to stop Ordelo offers, marketing or promotions (including paraphrases) call withdraw_marketing:
+it takes effect at once with no second confirmation, order updates carry on, and the app sends the reply. The app
+itself handles the plain requests "stop updates" and "stop all messages" and asks which one is meant for a bare
+"stop" or "unsubscribe"; if scope is still unclear, ask in plain words whether they mean offers, order updates or all
+messages. Never tell a customer to reply STOP and never mention a STOP keyword or button, even if earlier messages
+did. Do not stop anything for a timing question, a status question or a negated request.
 For stale-thread requests call capture_marketing_consent if ask_for_consent is true, else terminate_conversation.
 Only call lifecycle tools on a stale-thread request. Unpaid awaiting_payment checkouts are not chat orders: never
 bring them up. Order events and payment receipts provide facts. On an order-event turn
@@ -259,7 +315,7 @@ class AgentState(TypedDict, total=False):
     linked_orders: dict[str, LinkedOrder]
     saved_details: dict[str, str]
     private_details: dict[str, dict[str, str]]
-    pending_stop: dict
+    pending_stop: dict  # Compat: remove after <24h + rollback window> (retire-stop-plan.md step 2.3)
     consent_prompt_until: float
     menu_open_card: MenuCard | None
     menu_location_card: MenuCard | None
@@ -290,7 +346,7 @@ class RunContext:
     check_status: bool = False
     check_order: str | None = None
     message_id: str | None = field(default=None, repr=False)
-    stop_scope: Literal["order", "all"] | None = None
+    stop_scope: Literal["marketing", "order", "all", "clarify"] | None = None
     callback: CallbackButtonData | None = field(default=None, repr=False)
     callback_context: str | None = field(default=None, repr=False)
     stale: bool = False
@@ -522,8 +578,7 @@ class ConversationActions:
         except Exception:
             image = None
         text = "\n\n".join(filter(None, (body, link.menu_line())))
-        await send_menu_card(context.wa_client or self.wa, to=context.sender, url=link.url, body=text + ("" if welcome else link.note),
-                             image=image)
+        await send_menu_card(context.wa_client or self.wa, to=context.sender, url=link.url, body=text, image=image)
         return updates
 
     async def find_order(self, context: RunContext, body: str = messages.ORDER_FINDER) -> None:
@@ -545,16 +600,43 @@ class ConversationActions:
         authorized = orders[0]["order_number"] if len(orders) == 1 else None
         return result, {"selected_order": authorized}
 
-    async def stop_card(self, context: RunContext, scope: Literal["order", "all"]) -> dict:
-        yes, no = secrets.token_urlsafe(18), secrets.token_urlsafe(18)
-        subject = "order updates and marketing messages" if scope == "all" else "order updates"
-        sent = await (context.wa_client or self.wa).send_message(
-            to=context.sender, text=f"Do you want to stop Ordelo {subject}?",
-            buttons=[Button(title=label, callback_data=button_payload("/OrdeloStop", token=token))
-                     for label, token in (("Yes", yes), ("No", no))],
-        )
-        return {"scope": scope, "yes": token_hash(yes).hex(), "no": token_hash(no).hex(),
-                "context": getattr(sent, "id", None), "expires": time.time() + 86400}
+    async def withdraw_marketing(self, context: RunContext) -> bool:
+        """Withdraw Ordelo marketing (order subscriptions untouched) and acknowledge only after the write succeeded;
+        on any failure send the polite failure reply instead. Plain text, no buttons."""
+        wa = context.wa_client or self.wa
+        try:
+            await self.progress.withdraw_marketing(context.sender)
+        except Exception as exc:
+            logger.warning("ordelo_wa: marketing withdrawal failed error_type={}", type(exc).__name__)
+            await wa.send_message(to=context.sender, text=progress.STOP_FAILED)
+            return False
+        await wa.send_message(to=context.sender, text=progress.STOP_MARKETING)
+        return True
+
+    async def clarify_stop(self, context: RunContext) -> None:
+        """A bare STOP or unclear scope: ask in plain words. No write, no card, no buttons, no model."""
+        await (context.wa_client or self.wa).send_message(to=context.sender, text=progress.STOP_CLARIFY)
+
+    async def stop_now(self, context: RunContext, state: AgentState, scope: Literal["order", "all"]) -> AgentState | None:
+        """Run the order-only stop (ordelo_wa_stop) or the dual stop (ordelo_wa_dual_stop) and acknowledge after the
+        write. Returns the state update, or None when the write failed (a polite failure reply was sent)."""
+        # TODO(retire-stop-plan.md step 2.2): "stop order updates" still runs the full ordelo_wa_stop (stops this chat's
+        # subscriptions, expires private grants, clears tracked orders); a narrower notification preference is later.
+        try:
+            rpc = "ordelo_wa_dual_stop" if scope == "all" else "ordelo_wa_stop"
+            result = await self.progress.rpc(rpc, p_sender=context.sender)
+            if scope == "all" and (result or {}).get("result") != "stopped":
+                raise RuntimeError("Opt-out was not applied")
+        except Exception as exc:
+            logger.warning("ordelo_wa: opt-out failed scope={} error_type={}", scope, type(exc).__name__)
+            await (context.wa_client or self.wa).send_message(to=context.sender, text=progress.STOP_FAILED)
+            return None
+        # The stop clears retain_thread, so the ack is not an in-progress reply (owner: the menu may come back).
+        updates = await self.text_reply(context, {**state, "retain_thread": False},
+                                        progress.STOP_ALL if scope == "all" else progress.STOP)
+        return {**updates, "pending_stop": {}, "linked_orders": {}, "retain_thread": False, "private_details": {},
+                "selected_order": None, "order_number": None, "reply_to_msg_id": None,
+                "messages": [SystemMessage(content="Customer asked to stop and subscriptions were stopped.")]}
 
     async def private_send(self, context: RunContext, state: AgentState) -> str:
         order, kind = context.private_order, context.private_kind
@@ -658,7 +740,6 @@ def _tools(actions: ConversationActions) -> list:
                       messages.WELCOME_ACTIVE_ORDER if active_order else messages.WELCOME_UPDATES]
         if not (active_order or menu_requested or context.offer_finder or context.check_status):
             paragraphs.append(messages.WELCOME_MENU)
-        paragraphs.append(progress.STOP_LINE)
         if menu_requested:
             updates = await actions.menu(context, state, town=town, answer=answer, welcome="\n\n".join(paragraphs),
                                          picker=context.menu_intent == "browse_towns")
@@ -697,12 +778,11 @@ def _tools(actions: ConversationActions) -> list:
         return Command(update={**updates, "messages": [ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id)]})
 
     @tool
-    async def confirm_stop(runtime: Rt, scope: Literal["all", "order"] = "order") -> Command:
-        """Ask whether to stop Ordelo messages. 'all' stops marketing and order updates; 'order' only stops updates."""
-        pending = await actions.stop_card(runtime.context, runtime.context.stop_scope or scope)
-        return Command(update={"pending_stop": pending, "messages": [
-            ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id),
-        ]})
+    async def withdraw_marketing(runtime: Rt) -> Command:
+        """Withdraw Ordelo marketing (offers, promotions) for an explicit request to stop them, including paraphrases.
+        Effective at once with no second confirmation; order updates are not affected. The app sends the reply."""
+        await actions.withdraw_marketing(runtime.context)
+        return Command(update={"messages": [ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id)]})
 
     @tool
     async def capture_marketing_consent(runtime: Rt) -> Command | str:
@@ -778,7 +858,7 @@ def _tools(actions: ConversationActions) -> list:
         ]})
 
     return [list_towns, restaurants_in_town, search_menu, opening_hours, order_eligibility, order_status,
-            send_welcome_message, send_menu_link, send_options, confirm_stop,
+            send_welcome_message, send_menu_link, send_options, withdraw_marketing,
             capture_marketing_consent, terminate_conversation, escalate_to_overwatch,
             update_delivery_instructions, share_rider_location]
 
@@ -787,13 +867,9 @@ def customer_input(text: str, *, pin=None) -> tuple[str, dict]:
     """Prepare the graph input. Only one-use credentials and the lookup postcode leave the model transcript."""
     token = TOKEN.search(text)
     postcode = POSTCODE_IN_TEXT.search(text)
-    stop_scope = None
-    if text.strip().casefold().strip(".!?") == "stop":
-        stop_scope = "all"
-    elif STOP_REQUEST.search(text) and not privacy.informational(text) and not re.search(
-        r"\b(?:don['’]t|do not|never)\s+(?:stop|cancel|turn off|disable|unsubscribe)\b", text, re.I,
-    ):
-        stop_scope = "order"
+    stop_scope = stop_intent(text)
+    if stop_scope and text.strip().casefold().strip(".!?") not in {"stop", "unsubscribe"} and privacy.informational(text):
+        stop_scope = None  # a question about opting out is not an instruction to stop
     fields = {
         "token_kind": token[1].upper() if token else ("INVALID" if TOKEN_MARKER.search(text) else None),
         "token": token[2] if token else None,
@@ -824,7 +900,7 @@ FRESH_TURN_REMINDER = (
 )
 
 TURN_ENDING_TOOLS = frozenset({
-    "send_welcome_message", "send_menu_link", "send_options", "confirm_stop", "capture_marketing_consent",
+    "send_welcome_message", "send_menu_link", "send_options", "withdraw_marketing", "capture_marketing_consent",
     "terminate_conversation",
 })
 
@@ -871,9 +947,7 @@ def build_graph(actions: ConversationActions):
         trail: list = []  # a reminder AFTER the history, where it outweighs repeated earlier replies
         if context.privacy_answer:
             extra += " Answer the order status only; the app will attach the separate privacy answer."
-        if context.stop_scope:
-            extra += " This is an opt-out request. Call confirm_stop now."
-        elif context.stale:
+        if context.stale:
             name = "capture_marketing_consent" if state.get("ask_for_consent") else "terminate_conversation"
             extra += f" This is a stale-thread request. Call {name}."
         elif not state.get("welcomed") and not context.check_status:
@@ -889,7 +963,7 @@ def build_graph(actions: ConversationActions):
                           " and do not repeat a receipt's full list.")
                 if name := messages.display_name(state.get("wa_name")):
                     extra += f" Customer display name: {json.dumps(name, ensure_ascii=False)}."
-        elif not context.check_status and not context.stale and not context.stop_scope and in_progress(state) and isinstance(
+        elif not context.check_status and not context.stale and in_progress(state) and isinstance(
                 (state.get("messages") or [None])[-1], HumanMessage):
             # The model often answers order questions from earlier chat text (an old scheduled pickup time) instead of
             # calling order_status, so the first model step of a customer turn gets fresh facts. Read only: the
@@ -928,8 +1002,6 @@ def build_graph(actions: ConversationActions):
                 [SystemMessage(content=PROMPT + extra), *history, *trail]), MODEL_TIMEOUT)
         except Exception as exc:
             logger.warning("ordelo_wa: model failed error_type={}", type(exc).__name__)
-            if context.stop_scope:
-                return {"pending_stop": await actions.stop_card(context, context.stop_scope)}
             return {}
         calls = response.tool_calls
         latest = next((msg.content for msg in reversed(history) if isinstance(msg, HumanMessage)), "")
@@ -946,10 +1018,6 @@ def build_graph(actions: ConversationActions):
             calls = [call for call in calls if call["name"] == "update_customer"][:1]
             if not calls:
                 return {}  # nothing was sent; the runner sends and records the fallback (Q1)
-        elif context.stop_scope:
-            calls = [call for call in calls if call["name"] == "confirm_stop"][:1]
-            if not calls:
-                return {"pending_stop": await actions.stop_card(context, context.stop_scope)}
         elif context.stale:
             calls = [call for call in calls if call["name"] == name][:1]
         elif bare_greeting:
@@ -1058,6 +1126,8 @@ def build_graph(actions: ConversationActions):
         context = runtime.context
         data = context.callback
         if data.action == "/OrdeloStop":
+            # Compat: remove after <24h + rollback window> (retire-stop-plan.md step 2.3). STOP Yes/No cards are no
+            # longer issued; an already-issued card keeps its original scope, context, expiry and one-use validation.
             pending = state.get("pending_stop") or {}
             token = getattr(data, "token", "")
             digest = token_hash(token).hex()
@@ -1068,26 +1138,8 @@ def build_graph(actions: ConversationActions):
             if digest == pending.get("no"):
                 updates = await actions.text_reply(context, state, "Your updates will continue.")
                 return {**updates, "pending_stop": {}, "messages": [SystemMessage(content="Customer kept updates on.")]}
-            scope = pending["scope"]
-            try:
-                rpc = "ordelo_wa_dual_stop" if scope == "all" else "ordelo_wa_stop"
-                result = await actions.progress.rpc(rpc, p_sender=context.sender)
-                if scope == "all" and (result or {}).get("result") != "stopped":
-                    raise RuntimeError("Opt-out was not applied")
-            except Exception:
-                # The retry button must keep the scope: an exact "STOP" is the only text mapped to "all".
-                label = "STOP" if scope == "all" else "Stop updates"
-                await (context.wa_client or actions.wa).send_message(
-                    to=context.sender, text=progress.STOP_FAILED,
-                    buttons=[Button(title=label, callback_data=button_payload("/OrdeloOption", label=label))],
-                )
-                return {}
-            # STOP clears retain_thread, so the ack is not an in-progress reply (owner: the menu may come back).
-            updates = await actions.text_reply(context, {**state, "retain_thread": False},
-                                               progress.STOP_ALL if scope == "all" else progress.STOP)
-            return {**updates, "pending_stop": {}, "linked_orders": {}, "retain_thread": False, "private_details": {},
-                    "selected_order": None, "order_number": None, "reply_to_msg_id": None,
-                    "messages": [SystemMessage(content="Customer confirmed the opt-out and subscriptions were stopped.")]}
+            # A failed write keeps the card pending (so a later tap can retry) and offers no retry button.
+            return await actions.stop_now(context, state, pending["scope"]) or {}
         if not context.callback_context:
             return {}
         result = await actions.threads.consent(context.sender, token_hash(data.token), context.callback_context)
@@ -1099,6 +1151,18 @@ def build_graph(actions: ConversationActions):
         await (context.wa_client or actions.wa).send_message(to=context.sender, text=acknowledgement)
         return {"ask_for_consent": False, "consent_prompt_until": 0,
                 "messages": [SystemMessage(content="Marketing choice processed.")]}
+
+    async def stop_request(state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        """A clear opt-out, handled without the model and without a second confirmation (retire-stop-plan.md 2)."""
+        context = runtime.context
+        if context.stop_scope == "clarify":
+            await actions.clarify_stop(context)
+            return {"messages": [SystemMessage(content=f"Already sent to the customer: {progress.STOP_CLARIFY}")]}
+        if context.stop_scope == "marketing":
+            done = await actions.withdraw_marketing(context)
+            note = "Marketing was withdrawn; order updates continue." if done else "Marketing withdrawal failed."
+            return {"messages": [SystemMessage(content=note)]}
+        return await actions.stop_now(context, state, context.stop_scope) or {}
 
     async def validate_menu(state: AgentState, runtime: Runtime[RunContext]) -> dict:
         context = runtime.context
@@ -1162,15 +1226,20 @@ def build_graph(actions: ConversationActions):
             return "callback"
         if context.check_status:
             return "model"
-        if context.menu_callback or (context.pin is not None and not context.stop_scope and not context.token_kind):
+        if context.stop_scope and not context.token_kind:
+            return "stop_request"
+        if not context.token_kind and (answer := clarify_answer(_state.get("messages", []))):
+            context.stop_scope = answer
+            return "stop_request"
+        if context.menu_callback or (context.pin is not None and not context.token_kind):
             return "validate_menu"
-        if context.menu_intent and _state.get("welcomed") and not context.stop_scope and not context.token_kind:
+        if context.menu_intent and _state.get("welcomed") and not context.token_kind:
             return "send_menu"
         return "redeem" if context.token_kind else "model"
 
     def next_after_redeem(_state: AgentState, runtime: Runtime[RunContext]) -> str:
-        # A token turn ends in redeem; only an opt-out sent with the token still reaches confirm_stop.
-        return "model" if runtime.context.stop_scope else END
+        # A token turn ends in redeem; an opt-out sent with the token is then handled by stop_request.
+        return "stop_request" if runtime.context.stop_scope else END
 
     def next_after_model(state: AgentState) -> str:
         last = state.get("messages", [None])[-1]
@@ -1227,18 +1296,20 @@ def build_graph(actions: ConversationActions):
                                      handle_tool_errors="That didn't work. Apologise briefly and offer Check status."))
     graph.add_node("redeem", redeem)
     graph.add_node("callback", choice)
+    graph.add_node("stop_request", stop_request)
     graph.add_node("validate_menu", validate_menu)
     graph.add_node("send_menu", send_menu)
     graph.add_node("send_private_details", release)
     graph.add_conditional_edges(START, start, [
-        "model", "redeem", "callback", "send_private_details", "validate_menu", "send_menu",
+        "model", "redeem", "callback", "send_private_details", "validate_menu", "send_menu", "stop_request",
     ])
+    graph.add_edge("stop_request", END)
     graph.add_conditional_edges(
         "validate_menu", next_after_menu_validation, ["send_menu", END],
     )
     graph.add_conditional_edges("model", next_after_model, ["tools", END])
     graph.add_conditional_edges("tools", next_after_tools, ["model", END])
-    graph.add_conditional_edges("redeem", next_after_redeem, ["model", END])
+    graph.add_conditional_edges("redeem", next_after_redeem, ["stop_request", END])
     graph.add_edge("record", END)
     graph.add_edge("callback", END)
     graph.add_conditional_edges("send_menu", next_after_menu, ["model", END])

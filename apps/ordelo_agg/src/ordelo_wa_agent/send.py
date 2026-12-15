@@ -5,6 +5,7 @@
     . ThreadedSender.send_location - sends a quoted WhatsApp location pin through the turn client
 """
 
+import re
 import time
 
 _UNSET = object()
@@ -14,6 +15,27 @@ def quote_for(state, order_number):
     """The receipt message id to quote for a reply about order_number: only the receipt stored for that same order."""
     reply_to = state.get("reply_to_msg_id")
     return reply_to if reply_to and order_number and state.get("order_number") == order_number else None
+
+
+_STOP_INSTRUCTION = re.compile(
+    r"\b(?:reply|respond|text|send|type|message|say)\b(?:\s+(?:with|me|us|back|the\s+(?:word|keyword)))*"
+    r"\s*[\"'“‘*_]*STOP\b", re.I)
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+
+
+def drop_stop_instructions(text: str) -> str:
+    """Remove any sentence telling the customer to reply STOP, so old conversation history cannot reintroduce the
+    retired keyword. Text without such a sentence is returned unchanged; a line left empty is removed."""
+    if not isinstance(text, str) or not _STOP_INSTRUCTION.search(text):
+        return text
+    lines = []
+    for line in text.split("\n"):
+        if _STOP_INSTRUCTION.search(line):
+            line = " ".join(part for part in _SENTENCE_BREAK.split(line) if not _STOP_INSTRUCTION.search(part))
+            if not line.strip():
+                continue
+        lines.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 class ThreadedSender:
@@ -42,8 +64,12 @@ class ThreadedSender:
                 kwargs.pop("reply_to_message_id")
         elif self.default_quote:
             kwargs["reply_to_message_id"] = self.default_quote
-        if self.event and self.pending_stop and "text" in kwargs:
-            kwargs["text"] += "\nUse the Yes or No buttons on the stop request to choose whether updates continue."
+        # The single outbound text boundary of a turn: STOP is no longer offered, whatever the model or history says.
+        for key in ("text", "caption"):
+            if isinstance(kwargs.get(key), str):
+                kwargs[key] = drop_stop_instructions(kwargs[key])
+        if "text" in kwargs and not kwargs["text"] and method == "send_message":
+            return None  # nothing but the retired instruction was left to send
         self.attempted = True
         result = await getattr(self.client, method)(**kwargs)
         self.returned = True

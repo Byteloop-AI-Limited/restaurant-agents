@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-07
+- Note (15 December 2026): the STOP Yes/No card and the STOP lines in the welcome and receipts are superseded by [ADR-0035](0035-retire-ordelo-whatsapp-stop-shortcut.md).
 - Decision owners: Restaurant platform owner and maintainers
 
 ## Context

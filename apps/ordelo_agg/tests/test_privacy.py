@@ -120,16 +120,19 @@ async def test_mixed_status_uses_scoped_status_and_app_policy_once():
 
 
 @pytest.mark.parametrize(("text", "scope"), [
-    ("STOP", "all"), ("Can you stop sending me order updates?", "order"),
-    ("Please stop sending marketing messages", "order"),
+    ("STOP", "clarify"), ("Can you stop sending me order updates?", "clarify"),
+    ("Please stop sending marketing messages", "marketing"),
 ])
-async def test_explicit_stop_uses_existing_confirmation(text, scope):
+async def test_explicit_stop_is_handled_without_a_card(text, scope):
+    """ADR-0035: an explicit opt-out is never treated as a privacy question and never gets a Yes/No card."""
     db = ClaimDb()
+    db.marketing_result = {"result": "withdrawn", "already": False}
     app, wa = build(db=db, model=FakeModel(RuntimeError("offline")))
     assert customer_input(text)[1]["stop_scope"] == scope
     await deliver(app, wa, text)
-    assert [button.title for button in wa.sent[-1]["buttons"]] == ["Yes", "No"]
+    assert not any(sent.get("buttons") for sent in wa.sent)
     assert not getattr(db, "stops", [])
+    assert getattr(db, "withdrawals", []) == (["ordelo_wa_marketing_withdraw"] if scope == "marketing" else [])
 
 
 async def test_opt_out_question_is_information_not_stop():

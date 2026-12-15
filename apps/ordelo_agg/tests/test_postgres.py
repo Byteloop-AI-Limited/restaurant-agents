@@ -123,6 +123,7 @@ async def test_pg_consent_card_closes_only_its_issuing_thread(pg, choice):
     assert (await graph.snapshot(thread))["ask_for_consent"] is False
     assert len(wa.sent) == 3
     assert wa.sent[-1] == {"to": PHONE, "text": YES_ACK if choice == "yes" else NO_ACK}
+    assert "STOP" not in YES_ACK
     follow = await graph.threads.allocate(PHONE, touch=True)
     assert follow["thread_id"] != thread
 

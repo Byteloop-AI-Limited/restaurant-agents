@@ -4,14 +4,13 @@ import re
 import unicodedata
 
 ENTRY_UNAVAILABLE = "We can't open the menu right now. Please try again later."
-UPDATES_NOTE = "\nOrder updates are available at checkout. Reply STOP to opt out."
 GREETING_NAMED = "Hi, {name}!"
 GREETING = "Hi there!"
 WELCOME_INTRO = (
     "I’m Ordelo’s AI assistant, and I’m here to help with your delivery or collection order. "
     "Ask me what’s on the menu or which restaurants are open."
 )
-WELCOME_UPDATES = "Once you’ve ordered, I’ll keep you posted here if you’ve chosen WhatsApp updates."
+WELCOME_UPDATES = "I can keep you posted here on orders you start from my menu link."
 WELCOME_ACTIVE_ORDER = "You can ask me how your order is getting on."
 WELCOME_MENU = "Ready to have a look? Tap Open menu below."
 

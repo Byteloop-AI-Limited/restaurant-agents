@@ -2,7 +2,10 @@
     . RPCs (OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_progress.sql): ordelo_wa_status,
       ordelo_wa_order_event_claim/finish, ordelo_wa_rich_claim, ordelo_wa_private_link_claim,
       ordelo_wa_handover_claim; graph.py calls ordelo_wa_redeem_invitation (with its 'receipt' key),
-      ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc.
+      ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc, and
+      ordelo_wa_marketing_withdraw through Progress.withdraw_marketing. That marketing-only RPC is defined in
+      OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_consent.sql: it suppresses Ordelo marketing and invalidates
+      a pending marketing Yes/No prompt, and never touches order subscriptions (retire-stop-plan.md section 2).
     . RPC (OrdeloAgent notifications/ordelo_wa_receipt.sql): ordelo_wa_receipt_claim, at most once per order.
     . Each claim resolves the subscription destination and its current chat thread (never a Python phone lookup).
     . label() and render() are the owner wording table: the facts for the event SystemMessage and the fallback text.
@@ -10,14 +13,14 @@
       looking_for_rider say a rider is being assigned and give no time; a delivery pickup time is phrased as the
       rider collecting from the restaurant (RIDER_PICKUP); collection is preparing from accepted.
       The event SystemMessage asks the model to send label() unchanged, so the wording table is what customers read.
-      STOP_LINE and Track order appear only on the payment receipt (owner Q6).
+      Track order appears only on the payment receipt (owner Q6); nothing sent carries a STOP instruction.
   Order event flow (Progress.order_event, plan agent-run-order-events.md P2):
     . A wake first waits EVENT_SETTLE (4 s): the claim snapshots the current milestone, so a burst of writes (accept,
       then its pickup time) sends one update and the later ticket claims as not due.
     . The app-wide _event_lock covers only the ticket claim, so no customer waits on another's model call.
     . Under runner.locked(sender): version guard (a late or replayed version changes nothing), linked-order
       record and order page, then the payment receipt on the first paid claim (sent directly through a
-      ThreadedSender with Track order + STOP, reply_to_msg_id/order_number stored, receipt SystemMessage).
+      ThreadedSender with Track order, reply_to_msg_id/order_number stored, receipt SystemMessage).
       A receipt claim RPC error skips the receipt; a receipt send that raises ends the ticket unconfirmed.
     . update_due: an agent run with only update_customer bound (graph.py). No send attempted -> one fallback label()
       send, recorded. An attempted send that raised -> no fallback, ticket unconfirmed (ADR 0006, owner Q1).
@@ -99,20 +102,22 @@ _PAYMENT = {
 
 EVENT_SETTLE = 4  # seconds a wake waits before claiming, so one accept sends one update (owner, 8 Dec 2026)
 UPDATED = "Your order has an update. Check your order page for details."
-STOP_LINE = "Reply STOP to stop updates."
 TRACK_BUTTON = "Track order"
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
 STOP_ALL = "Done. You won't get Ordelo marketing messages or order updates from this chat."
-STOP_FAILED = "Sorry, we couldn't process STOP just now. Please send STOP again in a minute."
+STOP_MARKETING = "Done - no more offers from Ordelo. Your order updates carry on as normal."
+STOP_CLARIFY = ("Would you like me to stop offers from Ordelo, stop updates for your order, or stop all messages? "
+                "Just tell me which.")
+STOP_FAILED = "Sorry, I couldn't update your message preferences just now. Please try again in a minute."
 CODE = ("Your Ordelo code is {code}. Type it on the checkout page to use your saved details. "
         "Don't share it: Ordelo will never ask you for this code.")
 DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to get your private order link "
                 "here. Don't share it: Ordelo will never ask you for this code.")
 DETAILS_ON = "Order details are on for {order}:\n{details}"
 PRIVATE_LINK = ("Your private order page for {order}.\n"
-                "Anyone with this link can see your order and address, so don't forward it. It stops working if you "
-                "reply STOP.")
+                "Anyone with this link can see your order and address, so don't forward it. If it reached the wrong "
+                "chat, ask here.")
 PRIVATE_LINK_BUTTON = "Open order page"
 HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when your order arrives. "
             "Ordelo will never ask you for it.")
@@ -165,7 +170,6 @@ def render_receipt(receipt: dict[str, Any]) -> str:
             lines.append(f"Payment received (hold placed): £{float(receipt['final_order_value']):.2f}")
     else:
         lines.append(label({"state": receipt.get("state")}))
-    lines.append(STOP_LINE)
     return "\n".join(lines)
 
 
@@ -245,6 +249,16 @@ class Progress:
 
     async def rpc(self, name: str, **params: Any) -> Any:
         return await asyncio.to_thread(lambda: self.db.rpc(name, params).execute().data)
+
+    async def withdraw_marketing(self, sender: str) -> bool:
+        """Withdraw Ordelo marketing for the sender via ordelo_wa_marketing_withdraw (OrdeloAgent
+        ordelo_datamodels/notifications/ordelo_wa_consent.sql). Order subscriptions are untouched. Returns the RPC's
+        `already` flag and raises RuntimeError unless it answered {result: 'withdrawn'}, so callers acknowledge
+        only after the write succeeded."""
+        result = await self.rpc("ordelo_wa_marketing_withdraw", p_sender=sender)
+        if not isinstance(result, dict) or result.get("result") != "withdrawn":
+            raise RuntimeError("Marketing withdrawal was not applied")
+        return bool(result.get("already"))
 
     async def status(self, sender: str, order_number: str | None, *, now: datetime | None = None) -> dict:
         rows = await self.rpc("ordelo_wa_status", p_sender=sender, p_order_number=order_number)

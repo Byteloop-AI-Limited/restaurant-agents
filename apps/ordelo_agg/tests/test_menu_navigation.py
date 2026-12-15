@@ -133,11 +133,11 @@ async def test_hold_still_sends_when_recording_fails(peer):
 
 @pytest.mark.parametrize("browse", [True, False])
 async def test_real_webhook_choices_and_native_location_correlation(peer, browse):
-    p = peer(call("send_welcome_message", answer="Welcome again. Reply STOP to opt out."))
+    p = peer(call("send_welcome_message", answer="Welcome again."))
     await post(p, "hello")
     welcome, = p.sends
     assert list(choices(welcome)) == ["Open menu"]
-    assert welcome.body["body"]["text"].count("STOP") == 1
+    assert "STOP" not in welcome.body["body"]["text"]
     assert not hasattr(p.db, "profile_reads")
     await tap(p, "open", welcome, "Open menu")
     location_card = p.sends[-1]

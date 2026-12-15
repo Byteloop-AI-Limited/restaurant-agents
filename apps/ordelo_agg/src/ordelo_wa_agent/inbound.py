@@ -93,6 +93,8 @@ class InboundHandler:
             if data.label == "Check status":
                 await self._runner.customer_turn(*identity, check_status=True)
             elif data.label in ("STOP", "Stop updates"):
+                # Compat: remove after <24h + rollback window> (retire-stop-plan.md step 2.3). Retry buttons are no
+                # longer issued; a replayed one is treated as the customer's text (STOP -> clarify, Stop updates -> stop).
                 await self._runner.customer_turn(*identity, text=data.label)
         elif (data.action in {"/OrdeloStop", "/OrdeloSelectConsent"}
               and set(data.model_extra or {}) == {"token"}

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import SystemMessage
 
-from ordelo_wa_agent import messages
+from ordelo_wa_agent import messages, progress
 from ordelo_wa_agent.graph import WELCOME_SEED
 from ordelo_wa_agent.progress import CODE
 from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
@@ -143,10 +143,10 @@ async def test_no_access_check_status_button_sends_menu_choices():
     assert len(model.inputs) == 2
 
 
-async def test_opt_out_sent_with_a_token_still_reaches_confirm_stop():
-    db, model = RedeemDb(check=False), FakeModel(call("confirm_stop", scope="order"))
+async def test_opt_out_sent_with_a_token_still_stops_after_the_token_outcome():
+    db, model = RedeemDb(check=False), FakeModel()
     app, wa = build(db=db, model=model)
     await deliver(app, wa, f"Stop my updates ORDELO-ME-{TOKEN}")
     assert wa.sent[0] == {"to": PHONE, "text": messages.TOKEN_INVALID}
-    assert [button.title for button in wa.sent[1]["buttons"]] == ["Yes", "No"] and len(wa.sent) == 2
-    assert len(model.inputs) == 1
+    assert wa.sent[1]["text"] == progress.STOP and "STOP" not in str(wa.sent[1].get("buttons"))
+    assert db.stops == ["ordelo_wa_stop"] and len(wa.sent) == 2 and model.inputs == []

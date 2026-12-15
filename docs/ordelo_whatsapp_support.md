@@ -38,8 +38,8 @@ See [deployment prerequisites](../apps/ordelo_agg/DEPLOYMENT.md#whatsapp-support
 
 `escalate_to_overwatch` calls `ordelo_wa_support_raise`. An explicit order
 cancellation or request for a person goes to support without a confirmation
-question. Asking whether cancellation is possible is advice only; STOP is a
-separate opt-out flow. Other reasons include a delivery marked delivered but
+question. Asking whether cancellation is possible is advice only; withdrawing
+messages is a separate flow (ADR-0035: no STOP keyword is advertised). Other reasons include a delivery marked delivered but
 reported missing, a late delivery when help is requested, wrong or missing
 items, food quality, an actual address change, a refund demand after declining
 to call the restaurant, uncertain payment evidence, or an unreachable restaurant.

@@ -7,7 +7,6 @@ import pytest
 
 from ordelo_wa_agent import messages
 from ordelo_wa_agent.graph import PROMPT, RunContext, order_record
-from ordelo_wa_agent.progress import STOP_LINE
 
 from test_app import BASE, PHONE, FakeModel, build, call, deliver, runner
 from test_conversation import ORDER, ClaimDb, event, state, wake
@@ -162,7 +161,7 @@ async def test_order_page_makes_replies_track_order_cards():
     update = o.wa.sent[o.before - 1]
     # Q6: an update is plain threaded text written by the model; Track order and STOP are only on the payment receipt.
     assert update["text"] == EVENT_UPDATE and "url" not in update and "buttons" not in update
-    assert STOP_LINE not in update["text"]
+    assert "STOP" not in update["text"]
     assert (await state(o.app))["order_pages"] == {ORDER: PAGE}
     await deliver(o.app, o.wa, "Any news?", mid="w2")
     reply = o.wa.sent[-1]
@@ -199,3 +198,12 @@ def test_prompt_carries_the_style_and_in_progress_rules():
                  "I don't have an arrival time yet.", "Never mention riders or delivery for collection orders"):
         assert rule in PROMPT, rule
     assert "Say when an arrival estimate is unavailable" not in PROMPT
+
+
+def test_customer_copy_never_mentions_stop():
+    from ordelo_wa_agent import messages, progress
+
+    assert "STOP" not in progress.PRIVATE_LINK.format(order="ORD-1")
+    assert "Anyone with this link" in progress.PRIVATE_LINK
+    assert "STOP" not in messages.WELCOME_UPDATES
+    assert not hasattr(messages, "UPDATES_NOTE") and not hasattr(progress, "STOP_LINE")

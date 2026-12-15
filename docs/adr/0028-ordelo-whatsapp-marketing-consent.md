@@ -3,6 +3,7 @@
 - Status: Accepted
 - Partly superseded by: [ADR-0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md) (STOP via a Yes/No card; idle close via the stale-thread job)
 - Date: 2026-12-07
+- Note (15 December 2026): the STOP provisions (point 5 and the compatibility keywords) are superseded by [ADR-0035](0035-retire-ordelo-whatsapp-stop-shortcut.md).
 - Decision owners: Restaurant platform owner and maintainers
 
 ## Context

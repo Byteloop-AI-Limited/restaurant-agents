@@ -22,7 +22,7 @@ NOW = __import__("datetime").datetime(2026, 12, 7, 23, 55, tzinfo=__import__("da
 
 OLD_TOOLS = [
     "list_towns", "restaurants_in_town", "search_menu", "opening_hours", "order_eligibility", "order_status",
-    "send_welcome_message", "send_menu_link", "send_options", "confirm_stop", "capture_marketing_consent",
+    "send_welcome_message", "send_menu_link", "send_options", "withdraw_marketing", "capture_marketing_consent",
     "terminate_conversation",
 ]
 
@@ -47,7 +47,7 @@ NEW_RULES = [
 ]
 
 OLD_RULES = [
-    "call send_welcome_message", "use confirm_stop", "capture_marketing_consent", "terminate_conversation",
+    "call send_welcome_message", "call withdraw_marketing", "capture_marketing_consent", "terminate_conversation",
     "call update_customer once with the supplied wording unchanged",
     "Call update_customer only when a system message in this exact turn",
     "Never put URLs, credentials, or verification codes into conversational answers.",

@@ -87,8 +87,10 @@ Use a fresh campaign key for another measured hold. Restrict access to
 individual numbers and names and agree retention with the database owner.
 
 The app and WhatsApp webhook must stay reachable to send the card. Hold mode
-intercepts public inbound messages and card taps, including STOP and Check
-status. Outbound order-event wakes and storefront ordering run independently.
+intercepts public inbound messages and card taps, including withdrawal requests
+(such as "no more offers", "stop updates" or a bare STOP) and Check status, while
+outbound order-event wakes and storefront ordering continue. So withdrawal does not
+work during a hold; check it with the hold switched off (ADR-0035).
 See [ADR-0032](../../docs/adr/0032-ordelo-wa-prelaunch-guard.md).
 
 ## Database access
@@ -120,8 +122,26 @@ state. Unknown IDs and IDs owned by another app return `404`.
 
 ## Disable and roll back
 
-**Version guard.** For full-release rollout, mixed versions or an unknown manifest, follow [full-release cutover and mixed-version recovery](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#cutover-and-mixed-version-recovery). A previous image is eligible only if the manifest proves both STOP effects and compatible grants, quote guards and payment ownership across the restored routes. If no dual-STOP-capable path is available, isolate both Meta ingress and outbound wakes and record opt-out unavailability. Keep the member command unregistered and denied on restore.
+**Version guard.** For full-release rollout, mixed versions or an unknown manifest, follow [full-release cutover and mixed-version recovery](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#cutover-and-mixed-version-recovery). A previous image is eligible only if the manifest proves both withdrawal effects (order-only `ordelo_wa_stop` and `ordelo_wa_dual_stop`) and compatible grants, quote guards and payment ownership across the restored routes. The pre-ADR-0035 image still advertises STOP and handles it with its Yes/No card, so it is a valid rollback; keep `ordelo_wa_marketing_withdraw`, `ordelo_wa_stop` and `ordelo_wa_dual_stop` and all suppression records in place. If no dual-STOP-capable path is available, isolate both Meta ingress and outbound wakes and record opt-out unavailability. Keep the member command unregistered and denied on restore.
 The instructions below apply only to a verified ADR-0029 (graph) deployment and matching SQL, grants and callers. The [dated operations runbook](../../../OrdeloAgent/docs/ordelo-wa-operations.md#3-stop-sends) uses the old `ordelo_wa_stop`, which stops order updates only.
+
+### Release order for the STOP retirement (ADR-0035)
+
+1. Apply OrdeloAgent `notifications/ordelo_wa_consent.sql` (adds `ordelo_wa_marketing_withdraw`, granted to
+   `service_role`) **before** the peer deploy; the new peer calls it.
+2. Deploy the peer.
+3. Deploy the storefront (STOP copy removed from the checkout hint and order-status panel).
+
+Rollback: redeploy the previous peer image (its STOP card still works) and the previous storefront; no SQL
+rollback. Roll back application builds independently of consent records.
+
+Withdrawal behaviour: a clear "no more offers" request calls `ordelo_wa_marketing_withdraw` (marketing only;
+order updates continue) without the model. "Stop updates" or "unsubscribe from updates" calls `ordelo_wa_stop` directly
+(order updates only, including expiry of private order-page grants). "Stop all messages" calls
+`ordelo_wa_dual_stop` directly. A bare STOP or "unsubscribe" gets a plain-language question and no write; a short answer straight after it ("offers", "updates", "all") acts without the model. Paraphrases use the
+model tool `withdraw_marketing`. Acknowledgements follow a successful write. Nothing advertises STOP, and
+`send.drop_stop_instructions` strips any "reply STOP" sentence. Cards issued before the release are still
+honoured; remove that callback and the `runner.py` `pending_stop` guard after 24 hours and the rollback window.
 
 Point the Ordelo number's webhook away from this app. Roll back with `fly deploy` of the previous image.
 Outbound sends have no config switch (owner, 7 December 2026). For an immediate pause without a deploy, use the emergency
@@ -204,8 +224,8 @@ Apply `ordering/ordelo_wa_entry.sql` before deploying this route.
 
 This guide describes the ADR-0029 graph peer. For the next deployment, use the [cross-project implementation and release plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md) to align the peer image, SQL contracts, backend, storefront and payment configuration. Record the actual revisions and approved disable/restore controls in the [release manifest](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#revision-manifest-and-preflight).
 
-The peer maintainer records the selected model, scoped credential reference and measured runtime limits. The storefront owner records the public storefront origin and read contract. The release lead sets and verifies greeting, follow-up and fallback thresholds and zero scope violations. Use the [proposed starting values in master §1](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md#1-extend-the-existing-peer-entrypoint). Without model settings, ordinary model replies are unavailable; the STOP
-Yes/No card and order-event and details wakes still run. The runner's retry
+The peer maintainer records the selected model, scoped credential reference and measured runtime limits. The storefront owner records the public storefront origin and read contract. The release lead sets and verifies greeting, follow-up and fallback thresholds and zero scope violations. Use the [proposed starting values in master §1](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md#1-extend-the-existing-peer-entrypoint). Without model settings, ordinary model replies are unavailable; clear withdrawal requests, the
+bare-STOP clarification and order-event and details wakes still run. The runner's retry
 message is only for an exception that escapes the turn before a send attempt,
 not for a model error handled in the graph.
 
@@ -215,13 +235,13 @@ Membership work is limited to the provider-neutral schema, verified-principal an
 
 The peer follows the SFCS agent pattern. The webhook handler (`inbound.py`) only validates the inbox, sender and
 message id, dedupes, and passes updates admitted to the conversation and their WhatsApp display names into the graph (`graph.py`, run by
-`runner.py` on `ordelo_wa_thread_for_turn` threads with `AsyncPostgresSaver`). Every message, STOP included, is
+`runner.py` on `ordelo_wa_thread_for_turn` threads with `AsyncPostgresSaver`). Every message, withdrawal requests included, is
 recorded in the thread. A new thread is seeded with `Call tool send_welcome_message`; the model sends one welcome
 card ("Hi, <name>! Welcome to Ordelo.", the answer to the first message, Open menu). There is no deterministic welcome
 fallback. The graph can send text or use reply tools (menu link, up to three
 buttons, list, Yes/No). Facts come from lookup tools (towns, restaurants, menu
-search, hours, eligibility and order status). In the conversation flow, STOP gets a
-Yes/No card even during a model outage. Only Yes runs the opt-out. ORDELO-INV/ME tokens go straight to their tool out of band.
+search, hours, eligibility and order status). Withdrawal is routed by intent and
+acts without the model (ADR-0035; no STOP card is issued). ORDELO-INV/ME tokens go straight to their tool out of band.
 
 The order-event claim resolves the subscription destination to the current
 ORDELO_WA thread and starts one if needed. Order-started threads skip the
