@@ -9,6 +9,7 @@
     . EntryStatusRequest
     . rider_location_wake
   Routes
+    . GET /thread-hooks/debug-state-by-thread: local read of an Ordelo WhatsApp checkpoint by exact ID
     . POST /entry-status: the shopping-link in-progress check OrdeloAgent calls (ADR 0030); fails with 503, never
       returns or logs the customer's phone or the token hash
 """
@@ -22,7 +23,7 @@ from datetime import UTC, datetime
 from typing import Any, Callable
 from uuid import UUID
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Response
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
 from loguru import logger
 from pydantic import BaseModel, Field
 from pywa import filters
@@ -49,10 +50,18 @@ from ordelo_wa_agent.storefront import Storefront
 
 ENTRY_STATUS_BUDGET = 1.5  # under OrdeloAgent's 2 s client timeout, so OA sees our 503 rather than its own timeout
 CHAT_NUMBER_BUDGET = 0.5  # a cold Graph API lookup must not use up the entry-status budget
+LOCAL_DEBUG_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", re.IGNORECASE)
+PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "cf-ray", "cf-connecting-ip")
 
 
 class EntryStatusRequest(BaseModel):
     token_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class DebugThreadState(BaseModel):
+    thread_id: str
+    is_active: bool
+    state: dict[str, Any]
 
 
 @dataclass
@@ -179,6 +188,38 @@ def create_ordelo_wa_app(
     @app.get("/identity")
     async def identity():
         return {"app": APP_KEY, "waba_namespace": WABA_NAMESPACE}
+
+    @app.get(
+        "/thread-hooks/debug-state-by-thread",
+        tags=["thread-hooks"],
+        responses={404: {"description": "Thread not found or request reached the app through a proxy"},
+                   503: {"description": "Thread debugging unavailable"}},
+    )
+    async def debug_state_by_thread(
+        thread_id: str,
+        request: Request,
+        response: Response,
+    ) -> DebugThreadState:
+        """Read an active or closed Ordelo WhatsApp thread from the local Swagger on port 3101."""
+        # The local Cloudflare connector also connects over loopback. Require a
+        # loopback Host and reject requests carrying any proxy headers.
+        if (request.client is None or request.client.host not in {"127.0.0.1", "::1"}
+                or not LOCAL_DEBUG_HOST.fullmatch(request.headers.get("host", ""))
+                or any(header in request.headers for header in PROXY_HEADERS)):
+            raise HTTPException(404, "Not Found")
+        if not THREAD_ID.fullmatch(thread_id):
+            raise HTTPException(404, "Thread not found")
+        try:
+            is_active = await runner.threads.owned_thread_status(thread_id)
+            state = await runner.snapshot(thread_id) if is_active is not None else None
+        except Exception as exc:
+            logger.warning("ordelo_wa: thread debug unavailable error_type={}", type(exc).__name__)
+            raise HTTPException(503, "Thread state unavailable") from None
+        if is_active is None:
+            raise HTTPException(404, "Thread not found")
+
+        response.headers["Cache-Control"] = "no-store"
+        return DebugThreadState(thread_id=thread_id, is_active=is_active, state=state or {})
 
     async def public_number() -> str:
         """The peer's own public WhatsApp number, cached on app.state after the first lookup."""

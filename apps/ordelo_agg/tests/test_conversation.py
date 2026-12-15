@@ -79,8 +79,14 @@ async def test_named_first_message_answers_question_without_resolving_shopping_l
     await deliver(app, wa, "Do you cover Bromley?")
     await deliver(app, wa, "Do you cover Bromley?")
     sent, = wa.sent
-    assert sent["text"] == ("Hi, Priya! Tap Open menu.\nLinked orders get updates here. Reply STOP to opt out."
-                            "\n\nYes, we cover Bromley.")
+    assert sent["text"] == (
+        "Hi, Priya! I’m Ordelo’s AI assistant, and I’m here to help with your delivery or collection order. "
+        "Ask me what’s on the menu or which restaurants are open."
+        "\n\nOnce you’ve ordered, I’ll keep you posted here if you’ve chosen WhatsApp updates."
+        "\n\nReady to have a look? Tap Open menu below."
+        "\n\nReply STOP to stop updates."
+        "\n\nYes, we cover Bromley."
+    )
     assert [button.title for button in sent["buttons"]] == ["Open menu"]
     assert not [name for name, _ in db.requests if name.startswith(("ordelo_wa_entry", "ordelo_wa_profile"))]
     observed = await state(app)
@@ -238,7 +244,8 @@ async def test_first_reply_without_welcome_call_still_sends_the_named_welcome():
     app, wa = build(model=model)
     await deliver(app, wa, "Do you cover Bromley?")
     sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya! Tap Open menu.") and "Yes, we cover Bromley." in sent["text"]
+    assert sent["text"].startswith("Hi, Priya! I’m Ordelo’s AI assistant")
+    assert "Yes, we cover Bromley." in sent["text"]
     assert (await state(app))["welcomed"]
 
 

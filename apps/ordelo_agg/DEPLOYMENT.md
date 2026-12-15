@@ -108,6 +108,16 @@ from the conversation. Apply OrdeloAgent's
 scripts/run-agent.sh --app ordelo_agg   # port 3101; use another port if a restaurant app is running
 ```
 
+## Inspect a saved WhatsApp thread
+
+In the peer's [local Swagger](http://localhost:3101/docs), execute
+`GET /thread-hooks/debug-state-by-thread` with the full `ORDELO_WA-<uuid>`.
+The route requires a direct loopback request and returns `404` through the
+public tunnel.
+The JSON response includes the active flag and the latest saved graph state,
+including saved messages. A thread with a row and no checkpoint has an empty
+state. Unknown IDs and IDs owned by another app return `404`.
+
 ## Disable and roll back
 
 **Version guard.** For full-release rollout, mixed versions or an unknown manifest, follow [full-release cutover and mixed-version recovery](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#cutover-and-mixed-version-recovery). A previous image is eligible only if the manifest proves both STOP effects and compatible grants, quote guards and payment ownership across the restored routes. If no dual-STOP-capable path is available, isolate both Meta ingress and outbound wakes and record opt-out unavailability. Keep the member command unregistered and denied on restore.

@@ -141,7 +141,9 @@ async def test_welcome_with_open_menu_is_refused_for_a_collection_order():
                     state_update_dict={"retain_thread": True, "linked_orders": orders})
     await deliver(app, wa, "Show me the menu")
     sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya!\n") and "Tap Open menu" not in sent["text"]
+    assert sent["text"].startswith("Hi, Priya! I’m Ordelo’s AI assistant")
+    assert "You can ask me how your order is getting on." in sent["text"]
+    assert "Tap Open menu" not in sent["text"]
     assert sent["text"].endswith(messages.ORDER_IN_PROGRESS.format(mode="collection"))
     assert [button.title for button in sent["buttons"]] == ["Check status"]
     assert not [name for name, _ in db.requests if name in MENU_RPCS]

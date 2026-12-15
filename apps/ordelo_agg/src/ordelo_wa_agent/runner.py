@@ -3,6 +3,7 @@
     . ThreadDatabase, GraphRunner
   Key Functions:
     . GraphRunner.customer_turn - supplies the inbound WhatsApp message id to customer-scoped tools
+    . ThreadDatabase.owned_thread_status - reads the stored owner and active flag for operator inspection
 """
 
 import asyncio
@@ -34,7 +35,7 @@ THREAD_ID = re.compile(r"ORDELO_WA-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 class ThreadDatabase:
-    """Calls the existing OrdeloAgent thread and marketing-consent RPCs."""
+    """Calls the OrdeloAgent thread and consent RPCs and reads thread ownership."""
 
     def __init__(self, pool_provider: Callable[[], Awaitable[Any]]) -> None:
         self.pool = pool_provider
@@ -51,6 +52,13 @@ class ThreadDatabase:
     async def current(self, sender: str) -> str | None:
         result = await self.call("SELECT public.ordelo_wa_thread_current(%s)", (sender,))
         return result.get("thread_id") if result.get("result") == "active" else None
+
+    async def owned_thread_status(self, thread_id: str) -> bool | None:
+        """True for active, False for closed, and None for a missing or foreign thread."""
+        return await self.call(
+            "SELECT (SELECT is_active FROM public.thread WHERE thread_id = %s AND agent = 'ORDELO_WA')",
+            (thread_id,),
+        )
 
     async def entry_destination(self, token_hash: str) -> str | None:
         """The phone number of a shopping link's entry (expired or not), or None; see ordering/ordelo_wa_entry.sql."""

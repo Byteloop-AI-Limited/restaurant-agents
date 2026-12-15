@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Amended by: [ADR-0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md) (the peer may reuse shared `rest_agent` primitives)
+- Amended by: [ADR-0034](0034-peer-application-diagnostics.md) (peer applications may provide their own diagnostic routes)
 - Date: 2026-12-06
 - Decision owners: Restaurant platform owner and maintainers
 

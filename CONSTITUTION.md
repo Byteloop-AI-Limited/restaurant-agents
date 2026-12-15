@@ -9,6 +9,8 @@
 - Amendment: webhook signature validation disabled for all apps 2026-08-17
   (`WABA_VALIDATE_UPDATES = False`), superseding this document's earlier
   `validate_updates=True` requirement. See ADR-0022.
+- Amendment: peer applications may provide their own diagnostic routes
+  2026-12-15. See ADR-0034.
 - SFCS source: `feature/fly-move@ce46201ddf68ce082278ca94b4f5ffdf3ba35b7c`
 - BNAT source: `main@db3d4be6b3417338ae12a99a18f1194914482563`
 - ELAS source: design evidence only, `~/bloop/elai` (excluded from migration,
@@ -90,8 +92,8 @@ one worker; no module-global clients; never import another application
 package. It must not have a `RestaurantIdentity`, call
 `create_restaurant_app`, construct a `RestaurantRuntime`, Operational Lookup
 Cache or `GraphAdapter`, or register restaurant handlers, rider/admin flows,
-debug/HIL routes or restaurant-prefixed routes. It composes its own small
-runtime from shared primitives.
+or restaurant-prefixed routes. It composes its own small runtime from shared
+primitives and may provide its own diagnostic routes for the data it owns.
 
 Restaurant runtimes refuse the peer namespace: restaurant debug and HIL
 routes return `404` for `ORDELO_WA-` thread ids before any graph call, and

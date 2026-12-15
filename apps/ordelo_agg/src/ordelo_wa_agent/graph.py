@@ -622,18 +622,24 @@ def _tools(actions: ConversationActions) -> list:
         Provide town only for an explicitly requested shopping location."""
         name = messages.display_name(runtime.state.get("wa_name"))
         greeting = messages.GREETING_NAMED.format(name=name) if name else messages.GREETING
-        body = f"{greeting}\n{messages.WELCOME_UPDATES}"
         content = next((msg.content for msg in reversed(runtime.state["messages"]) if isinstance(msg, HumanMessage)), "")
         if isinstance(content, str) and GREETING_ONLY.fullmatch(content.strip()):
             open_menu, answer, town = False, "", None
-        if in_progress(runtime.state):
-            body = f"{greeting.removesuffix(' Tap Open menu.')}\n{messages.WELCOME_UPDATES}"
-        if open_menu or runtime.context.menu_intent or town:
-            short_body = f"{greeting.removesuffix(' Tap Open menu.')}\n{messages.WELCOME_UPDATES}"
-            updates = await actions.menu(runtime.context, runtime.state, town=town, answer=answer, welcome=short_body,
-                                         picker=runtime.context.menu_intent == "browse_towns")
+        context, state = runtime.context, runtime.state
+        active_order = in_progress(state)
+        menu_requested = bool(open_menu or context.menu_intent or town)
+        paragraphs = [f"{greeting} {messages.WELCOME_INTRO}",
+                      messages.WELCOME_ACTIVE_ORDER if active_order else messages.WELCOME_UPDATES]
+        if not (active_order or menu_requested or context.offer_finder or context.check_status):
+            paragraphs.append(messages.WELCOME_MENU)
+        paragraphs.append(progress.STOP_LINE)
+        if menu_requested:
+            updates = await actions.menu(context, state, town=town, answer=answer, welcome="\n\n".join(paragraphs),
+                                         picker=context.menu_intent == "browse_towns")
         else:
-            updates = await actions.text_reply(runtime.context, runtime.state, "\n\n".join(filter(None, (body, answer))))
+            if answer:
+                paragraphs.append(answer)
+            updates = await actions.text_reply(context, state, "\n\n".join(paragraphs))
         return Command(update={**updates, "welcomed": True, "messages": [
             ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id),
         ]})
