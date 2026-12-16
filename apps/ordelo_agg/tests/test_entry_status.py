@@ -65,6 +65,20 @@ def post(app, token_hash=TOKEN_HASH):
     return response, [line for line in lines if "entry_status" in line]
 
 
+def test_released_collection_order_is_clear():
+    app, _ = make()
+
+    async def seed():
+        graph = runner(app)
+        thread = (await graph.threads.allocate(PHONE, touch=True))["thread_id"]
+        order = order_record(ORDER, {"state": "preparing", "collection": True}, released=True)
+        await graph.run(RunContext(PHONE, thread), persist_only=True,
+                        state_update_dict={"retain_thread": False, "linked_orders": {ORDER: order}})
+
+    asyncio.run(seed())
+    assert post(app)[0].json() == {"result": "clear"}
+
+
 def test_retained_chat_is_in_progress_with_the_selected_order():
     app, threads = make()
     asyncio.run(chat(app, retain=True, orders=(ORDER, OTHER), selected=OTHER))

@@ -122,6 +122,11 @@ and states the current status without claiming restaurant acceptance prematurely
 Replies resume that thread. Checkout's `customer_name` fallback is normally null
 because checkout stores a synthetic W-key, not a typed name.
 
+A returned collection ready-at or ready-to-collect order-event update includes the restaurant's validated public
+phone and name, or a generic contact line, and releases that order from chat retention. Later events preserve the
+release; the menu and entry gate open immediately unless another unreleased order retains the chat. Status replies
+are unchanged. The normal inactivity notice remains in place for chats with a customer message.
+
 Unpaid checkout events never create a chat, retain it or block the menu. The
 stale job and peer recheck use the same close-due predicate: the later of idle
 expiry and qualifying checkout activity plus grace (0–30 minutes, default 15).

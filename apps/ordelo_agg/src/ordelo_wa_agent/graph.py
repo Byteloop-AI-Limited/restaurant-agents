@@ -13,6 +13,7 @@
     . escalate_to_overwatch (support_tools.escalate) is a mutating customer tool: bound on customer turns only, not in
       READ_ONLY_TOOLS, so it runs alone in a step; the model's reply must follow its result.
     . Every model call is bounded by MODEL_TIMEOUT (20 s), so the event fallback (owner Q1) fires promptly.
+    . Linked orders preserve a released flag after a collection update; released orders do not retain the chat.
     . AgentState carries the SFCS-shaped current order pair order_number and reply_to_msg_id (Q4, Q11, Q12).
     . After the payment receipt, customer replies and status answers are plain text quoting it (reply_to_msg_id):
       WhatsApp drops the quote bubble on a URL card, and Track order lives on the receipt (Q6).
@@ -378,7 +379,7 @@ Rt = ToolRuntime[RunContext, Any]
 
 
 def order_record(order_number: str, milestone: dict, version: int = 0,
-                 subscription_id: str | None = None) -> LinkedOrder:
+                 subscription_id: str | None = None, *, released: bool = False) -> LinkedOrder:
     state = milestone.get("state")
     return {
         "order_number": order_number, "milestone": milestone, "version": version,
@@ -387,12 +388,14 @@ def order_record(order_number: str, milestone: dict, version: int = 0,
             "open": bool(state) and state != "awaiting_payment" and state not in TERMINAL, "collection": bool(milestone.get("collection")),
             "rider_assigned": state in progress.HANDOVER_STATES, "rider_changed": bool(milestone.get("rider_changed")),
             "on_its_way": state == "on_its_way", "ready_for_collection": state == "ready_for_collection",
+            "released": released,
         },
     }
 
 
 def retain_orders(orders: dict[str, LinkedOrder]) -> bool:
-    return any(order["flags"]["open"] and order.get("milestone", {}).get("state") != "awaiting_payment"
+    return any(order["flags"]["open"] and not order["flags"].get("released")
+               and order.get("milestone", {}).get("state") != "awaiting_payment"
                for order in orders.values())
 
 

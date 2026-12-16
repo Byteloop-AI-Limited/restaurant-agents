@@ -252,7 +252,10 @@ A rider acknowledgement can send its own fixed line, quoting only that order's
 stored receipt if available. Rich details, private links and handover claims
 resolve their destination the same way.
 
-The latest root checkpoint's `retain_thread` stays true while a linked order is open. Stale candidates arrive
+The latest root checkpoint's `retain_thread` stays true while an open linked paid order has not been released.
+A returned ready-at or ready-to-collect update releases that collection order, adds the restaurant contact sentence,
+and immediately permits another order unless another unreleased order retains the chat. Later events preserve release.
+Stale candidates arrive
 from `job_terminate_stale_active_threads_new()` at `POST /thread-hooks/ORDELO_WA/terminate-stale-active-threads`
 (SFCS body, 202). After the configured idle period (default 10 minutes), the peer asks for consent when due or
 closes with a notice if the customer wrote in the thread. At 24 hours the peer closes silently, regardless of
