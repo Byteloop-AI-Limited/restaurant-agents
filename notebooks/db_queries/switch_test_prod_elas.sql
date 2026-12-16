@@ -115,7 +115,7 @@
 
 -- select * from ordelo_config where config_key like 'ELAS%';
 -- select * from ordelo_config where config_key like 'SFCS%';
--- ELAS_RESTAURANT_CONFIRMATION_TIMEOUT_TIME, ELAS_WEB_ORDERING_PAUSED - to be deleted.
+-- ELAS_RESTAURANT_CONFIRMATION_TIMEOUT_TIME - to be deleted.
 -- select * from rider_master ;
 
 
