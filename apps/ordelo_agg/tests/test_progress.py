@@ -142,9 +142,16 @@ def _event_service(milestone, *, town="orpington", base="https://ordelo.example.
         "result": "claimed", "chat_thread_id": THREAD, "destination": SENDER, "version": 2,
         "order_number": ORDER, "subscription_id": "subscription", "update_due": True,
         "milestone": milestone, "events": [], "town": town,
+        "restaurant_name": "Burger Nation", "restaurant_phone": "01689 123456",
     }
     service.rpc = AsyncMock(side_effect=[claim, {"result": "not_paid"}, None])
-    runner = SimpleNamespace(locked=locked, snapshot=AsyncMock(return_value=state or {}), run=AsyncMock())
+    checkpoint = dict(state or {})
+
+    async def run(*args, **kwargs):
+        checkpoint.update(kwargs.get("state_update_dict") or {})
+
+    runner = SimpleNamespace(locked=locked, snapshot=AsyncMock(side_effect=lambda _: dict(checkpoint)),
+                             run=AsyncMock(side_effect=run))
     return service, wa, runner
 
 
@@ -153,7 +160,10 @@ async def test_due_event_records_order_page_and_sends_plain_fallback():
     await service.order_event("ticket", runner)
     url = f"https://ordelo.example.test/town/orpington/orders/{ORDER}"
     assert runner.run.await_args_list[0].kwargs["state_update_dict"]["order_pages"] == {ORDER: url}
-    assert wa.send_message.await_args.kwargs["text"] == "Your order will be ready to collect at 18:40 UK time."
+    assert wa.send_message.await_args.kwargs["text"] == (
+        "Your order will be ready to collect at 18:40 UK time. "
+        "For any further updates, please call Burger Nation on 01689 123456."
+    )
     service.rpc.assert_awaited_with("ordelo_wa_order_event_finish", p_ticket="ticket", p_accepted=True)
 
 
