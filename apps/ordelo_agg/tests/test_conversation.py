@@ -14,7 +14,6 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from ordelo_wa_agent import messages
 from ordelo_wa_agent.graph import RunContext
-from ordelo_wa_agent.progress import STOP_ALL
 
 from test_app import PHONE, FakeConfigDb, FakeModel, build, call, deliver, runner
 
@@ -79,8 +78,13 @@ async def test_named_first_message_answers_question_without_resolving_shopping_l
     await deliver(app, wa, "Do you cover Bromley?")
     await deliver(app, wa, "Do you cover Bromley?")
     sent, = wa.sent
-    assert sent["text"] == ("Hi, Priya! Tap Open menu.\nLinked orders get updates here. Reply STOP to opt out."
-                            "\n\nYes, we cover Bromley.")
+    assert sent["text"] == (
+        "Hi, Priya! I’m Ordelo’s AI assistant, and I’m here to help with your delivery or collection order. "
+        "Ask me what’s on the menu or which restaurants are open."
+        "\n\nI can keep you posted here on orders you start from my menu link."
+        "\n\nReady to have a look? Tap Open menu below."
+        "\n\nYes, we cover Bromley."
+    )
     assert [button.title for button in sent["buttons"]] == ["Open menu"]
     assert not [name for name, _ in db.requests if name.startswith(("ordelo_wa_entry", "ordelo_wa_profile"))]
     observed = await state(app)
@@ -139,28 +143,6 @@ async def test_duplicate_and_older_versions_do_not_send_or_change_retention(term
     assert not (await state(app, OTHER)).get("linked_orders")
     assert len(wa.sent) == 3 and wa.sent[-1]["text"] == update_text
     assert [request["p_accepted"] for request in db.finished] == [True, False, False]
-
-
-async def test_model_outage_stop_waits_for_yes_and_events_still_run():
-    db = ClaimDb()
-    app, wa = build(db=db, model=FakeModel(RuntimeError("offline")))
-    await deliver(app, wa, "STOP")
-    card, = wa.sent
-    assert [button.title for button in card["buttons"]] == ["Yes", "No"]
-    assert not hasattr(db, "stops")
-    before = await state(app)
-    assert any(isinstance(msg, HumanMessage) and msg.content == "STOP" for msg in before["messages"])
-    wake(app, event(db, await runner(app).threads.current(PHONE), 1, update_due=True))
-    assert (await state(app))["retain_thread"]
-    assert "Yes or No" in wa.sent[-1]["text"]
-    yes = card["buttons"][0].callback_data
-    inbound = app.state.ordelo_wa_runtime.inbound
-    update = SimpleNamespace(id="tap", from_user=SimpleNamespace(wa_id=PHONE), data=yes,
-                             reply_to_message=SimpleNamespace(message_id="wamid.sent1"))
-    await inbound.callback(wa, update)
-    assert db.stops == ["ordelo_wa_dual_stop"] and wa.sent[-1]["text"] == STOP_ALL
-    await inbound.callback(wa, update)
-    assert db.stops == ["ordelo_wa_dual_stop"]
 
 
 async def test_no_deterministic_welcome_in_model_outage():
@@ -238,7 +220,8 @@ async def test_first_reply_without_welcome_call_still_sends_the_named_welcome():
     app, wa = build(model=model)
     await deliver(app, wa, "Do you cover Bromley?")
     sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya! Tap Open menu.") and "Yes, we cover Bromley." in sent["text"]
+    assert sent["text"].startswith("Hi, Priya! I’m Ordelo’s AI assistant")
+    assert "Yes, we cover Bromley." in sent["text"]
     assert (await state(app))["welcomed"]
 
 
@@ -261,30 +244,6 @@ async def test_stale_consent_failure_makes_one_attempt():
     await graph.stale_turn(thread, PHONE, "stale")
     assert len(model.inputs) == 1 and graph.threads.consent_issue.await_count == 1
     assert "capture_marketing_consent" in model.inputs[0][-1].content  # the consent instruction, not terminate
-
-
-async def test_unanswered_stop_card_keeps_the_thread_open_when_stale():
-    app, wa = build(model=FakeModel(RuntimeError("offline"), call("terminate_conversation", reason="idle")))
-    await deliver(app, wa, "STOP")
-    graph = runner(app)
-    thread = await graph.threads.current(PHONE)
-    await graph.stale_turn(thread, PHONE, "stale")
-    assert await graph.threads.current(PHONE) == thread and len(wa.sent) == 1
-
-
-async def test_failed_full_stop_retry_button_keeps_the_full_scope():
-    class FailingStop(ClaimDb):
-        def rpc(self, name, args):
-            if name == "ordelo_wa_dual_stop":
-                return SimpleNamespace(execute=lambda: SimpleNamespace(data={"result": "unavailable"}))
-            return super().rpc(name, args)
-
-    app, wa = build(db=FailingStop(), model=FakeModel(RuntimeError("offline")))
-    await deliver(app, wa, "STOP")
-    update = SimpleNamespace(id="tap", from_user=SimpleNamespace(wa_id=PHONE), data=wa.sent[0]["buttons"][0].callback_data,
-                             reply_to_message=SimpleNamespace(message_id="wamid.sent1"))
-    await app.state.ordelo_wa_runtime.inbound.callback(wa, update)
-    assert [button.title for button in wa.sent[-1]["buttons"]] == ["STOP"]
 
 
 class SlowClaimDb(ClaimDb):

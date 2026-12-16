@@ -52,4 +52,4 @@ def create_app(*, offline_reply: bool = False, **factory_overrides):
     return app
 
 
-app = create_app(offline_reply=True)
+app = create_app()

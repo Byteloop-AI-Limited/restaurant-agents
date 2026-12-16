@@ -12,6 +12,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from ordelo_wa_agent.app import create_ordelo_wa_app
+from ordelo_wa_agent.consent import NO_ACK, YES_ACK
 
 from test_app import PHONE, FakeModel, FakeWa, call, deliver, make_settings, runner, values
 from test_conversation import ClaimDb, event, state
@@ -120,6 +121,9 @@ async def test_pg_consent_card_closes_only_its_issuing_thread(pg, choice):
     await app.state.ordelo_wa_runtime.inbound.callback(wa, tap)
     assert await graph.threads.current(PHONE) is None
     assert (await graph.snapshot(thread))["ask_for_consent"] is False
+    assert len(wa.sent) == 3
+    assert wa.sent[-1] == {"to": PHONE, "text": YES_ACK if choice == "yes" else NO_ACK}
+    assert "STOP" not in YES_ACK
     follow = await graph.threads.allocate(PHONE, touch=True)
     assert follow["thread_id"] != thread
 

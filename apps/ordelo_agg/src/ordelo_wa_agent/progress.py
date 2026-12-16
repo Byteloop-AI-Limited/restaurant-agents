@@ -1,8 +1,11 @@
-"""Order status, the payment receipt and agent-run order events over OrdeloAgent's ordelo_wa_* RPCs.
+"""Order status, payment receipts, order events, and rider-location wakes over OrdeloAgent RPCs.
     . RPCs (OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_progress.sql): ordelo_wa_status,
       ordelo_wa_order_event_claim/finish, ordelo_wa_rich_claim, ordelo_wa_private_link_claim,
       ordelo_wa_handover_claim; graph.py calls ordelo_wa_redeem_invitation (with its 'receipt' key),
-      ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc.
+      ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc, and
+      ordelo_wa_marketing_withdraw through Progress.withdraw_marketing. That marketing-only RPC is defined in
+      OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_consent.sql: it suppresses Ordelo marketing and invalidates
+      a pending marketing Yes/No prompt, and never touches order subscriptions (retire-stop-plan.md section 2).
     . RPC (OrdeloAgent notifications/ordelo_wa_receipt.sql): ordelo_wa_receipt_claim, at most once per order.
     . Each claim resolves the subscription destination and its current chat thread (never a Python phone lookup).
     . label() and render() are the owner wording table: the facts for the event SystemMessage and the fallback text.
@@ -10,23 +13,25 @@
       looking_for_rider say a rider is being assigned and give no time; a delivery pickup time is phrased as the
       rider collecting from the restaurant (RIDER_PICKUP); collection is preparing from accepted.
       The event SystemMessage asks the model to send label() unchanged, so the wording table is what customers read.
-      STOP_LINE and Track order appear only on the payment receipt (owner Q6).
+      Track order appears only on the payment receipt (owner Q6); nothing sent carries a STOP instruction.
   Order event flow (Progress.order_event, plan agent-run-order-events.md P2):
     . A wake first waits EVENT_SETTLE (4 s): the claim snapshots the current milestone, so a burst of writes (accept,
       then its pickup time) sends one update and the later ticket claims as not due.
     . The app-wide _event_lock covers only the ticket claim, so no customer waits on another's model call.
     . Under runner.locked(sender): version guard (a late or replayed version changes nothing), linked-order
       record and order page, then the payment receipt on the first paid claim (sent directly through a
-      ThreadedSender with Track order + STOP, reply_to_msg_id/order_number stored, receipt SystemMessage).
+      ThreadedSender with Track order, reply_to_msg_id/order_number stored, receipt SystemMessage).
       A receipt claim RPC error skips the receipt; a receipt send that raises ends the ticket unconfirmed.
     . update_due: an agent run with only update_customer bound (graph.py). No send attempted -> one fallback label()
       send, recorded. An attempted send that raised -> no fallback, ticket unconfirmed (ADR 0006, owner Q1).
     . Not due: persist_only record, the model does not run (Q7).
+    . Phase 4: a claim whose events include rider_instructions_acknowledged sends one fixed line quoting that order's
+      receipt (once per event_key, state.instruction_acks, even when the version guard then ends the ticket).
     . Terminal milestone: after the update, order_number/reply_to_msg_id are released when they name this order.
     . finish(accepted) is True when a send returned (or for a not-due record); it always runs in finally.
   Functions/Classes
     . label, render, render_receipt, order_page, render_details, _wall, _order_start
-    . Progress (rpc, status, order_event, _order_event, order_page_url, details, _handover, _release)
+    . Progress (rpc, status, order_event, rider_location, _order_event, order_page_url, details, _handover, _release)
 """
 
 import asyncio
@@ -40,6 +45,7 @@ from urllib.parse import quote
 from loguru import logger
 
 from ordelo_wa_agent.menu_card import send_url_card
+from ordelo_wa_agent.send import quote_for
 from ordelo_wa_agent.timing import PICKUP_ESTIMATE_STATES, WALL_TIME, order_timing
 
 
@@ -47,7 +53,8 @@ PHONE = re.compile(r"[1-9][0-9]{6,14}")
 TOWN_SLUG = re.compile(r"[a-z0-9-]+")
 
 _LABELS = {
-    "awaiting_payment": "Payment is still pending.",
+    "pending": "Payment is still pending.",
+    "not_completed": "The payment wasn’t completed, so you haven’t been charged.",
     "waiting_for_restaurant": "Waiting for the restaurant to accept your order.",
     "accepted": "The restaurant has accepted your order. We're assigning a rider and will keep you updated.",
     "preparing": "The restaurant is preparing your food.",
@@ -76,6 +83,16 @@ _REASONS = {
     "not_answered": "The restaurant didn’t confirm your order in time, so it was cancelled.",
     "cancelled_by_restaurant": "The restaurant cancelled your order.",
 }
+PAYMENT_STATE_WORDS = {
+    "pending": "Payment is still pending.",
+    "not_completed": "The payment wasn’t completed, so you haven’t been charged.",
+    "authorised": "A hold is placed on your card; you are charged when the order is picked up or collected.",
+    "captured": "Your payment has been taken.",
+    "release_pending": "We’re releasing your payment hold.",
+    "released": "Your payment hold has been released.",
+    "refund_pending": "We’re arranging your refund.",
+    "refunded": "Your payment has been refunded.",
+}
 _PAYMENT = {
     "released": "Your payment hold has been released.",
     "release_pending": "We’re releasing your payment hold.",
@@ -85,24 +102,30 @@ _PAYMENT = {
 
 EVENT_SETTLE = 4  # seconds a wake waits before claiming, so one accept sends one update (owner, 8 Dec 2026)
 UPDATED = "Your order has an update. Check your order page for details."
-STOP_LINE = "Reply STOP to stop updates."
 TRACK_BUTTON = "Track order"
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
 STOP_ALL = "Done. You won't get Ordelo marketing messages or order updates from this chat."
-STOP_FAILED = "Sorry, we couldn't process STOP just now. Please send STOP again in a minute."
+STOP_MARKETING = "Done - no more offers from Ordelo. Your order updates carry on as normal."
+STOP_CLARIFY = ("Would you like me to stop offers from Ordelo, stop updates for your order, or stop all messages? "
+                "Just tell me which.")
+STOP_FAILED = "Sorry, I couldn't update your message preferences just now. Please try again in a minute."
 CODE = ("Your Ordelo code is {code}. Type it on the checkout page to use your saved details. "
         "Don't share it: Ordelo will never ask you for this code.")
 DETAILS_CODE = ("Your Ordelo code for {order} is {code}. Type it on your order page to get your private order link "
                 "here. Don't share it: Ordelo will never ask you for this code.")
 DETAILS_ON = "Order details are on for {order}:\n{details}"
 PRIVATE_LINK = ("Your private order page for {order}.\n"
-                "Anyone with this link can see your order and address, so don't forward it. It stops working if you "
-                "reply STOP.")
+                "Anyone with this link can see your order and address, so don't forward it. If it reached the wrong "
+                "chat, ask here.")
 PRIVATE_LINK_BUTTON = "Open order page"
 HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when your order arrives. "
             "Ordelo will never ask you for it.")
 HANDOVER_STATES = ("rider_assigned", "on_its_way")
+
+
+INSTRUCTIONS_ACKNOWLEDGED = "rider_instructions_acknowledged"
+INSTRUCTIONS_SEEN = "Your rider has seen your updated delivery instructions."
 
 
 def label(state: dict[str, Any], *, pickup: str | None = None) -> str:
@@ -147,7 +170,6 @@ def render_receipt(receipt: dict[str, Any]) -> str:
             lines.append(f"Payment received (hold placed): £{float(receipt['final_order_value']):.2f}")
     else:
         lines.append(label({"state": receipt.get("state")}))
-    lines.append(STOP_LINE)
     return "\n".join(lines)
 
 
@@ -170,12 +192,47 @@ def render_details(details: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+def restaurant_contact(details: Any, public_phone: Any = None) -> dict[str, str] | None:
+    """The restaurant's phone for the model: unlocked order details first, else restaurant_master.public_phone
+    (ordelo_wa_status restaurant_phone); never guessed."""
+    for phone, name in ((details.get("phone"), details.get("restaurant")) if isinstance(details, dict) else (None, None),
+                        (public_phone, None)):
+        if isinstance(phone, str):
+            phone = phone.strip()
+            if len(phone) <= 20 and re.fullmatch(r"\+?[\d ()-]+", phone) and sum(c.isdigit() for c in phone) >= 7:
+                return {"restaurant": str(name or "")[:60], "phone": phone}
+    return None
+
+
+AUTHORISED_AFTER_HANDOVER = ("The hold on your card covers this order and the final charge is being processed; "
+                             "you won’t be charged twice.")
+
+
+def payment_wording(payment: str, state: Any) -> str:
+    """Wording for the payment state; an authorised hold after pickup, delivery or collection never says "charged at pickup"."""
+    if payment == "authorised" and state in ("on_its_way", "delivered", "collected"):
+        return AUTHORISED_AFTER_HANDOVER
+    return PAYMENT_STATE_WORDS[payment]
+
+
+def mode_is_delivery(collection: Any) -> bool:
+    return collection is False
+
+
 def _wall(state: dict[str, Any]) -> str | None:
     pickup = state.get("pickup")
     return f"{pickup} UK time" if isinstance(pickup, str) and WALL_TIME.fullmatch(pickup) else None
 
 
-def _order_start(claim: dict) -> str:
+def _order_start(claim: dict, receipt_text: str | None = None, page: str | None = None, *, paid: bool = False) -> str:
+    if paid:
+        result = ("This chat starts from a paid order. "
+                  f"This conversation started from an update on order {claim['order_number']}; "
+                  "the customer's earlier chat is in a closed thread.")
+        if receipt_text:
+            result += (f" The customer was sent this receipt:\n{receipt_text}"
+                       + (f"\nTrack order page: {page}" if page else ""))
+        return result
     return (
         f"This conversation started from an update on order {claim['order_number']}; "
         "the customer's earlier chat is in a closed thread"
@@ -193,6 +250,16 @@ class Progress:
     async def rpc(self, name: str, **params: Any) -> Any:
         return await asyncio.to_thread(lambda: self.db.rpc(name, params).execute().data)
 
+    async def withdraw_marketing(self, sender: str) -> bool:
+        """Withdraw Ordelo marketing for the sender via ordelo_wa_marketing_withdraw (OrdeloAgent
+        ordelo_datamodels/notifications/ordelo_wa_consent.sql). Order subscriptions are untouched. Returns the RPC's
+        `already` flag and raises RuntimeError unless it answered {result: 'withdrawn'}, so callers acknowledge
+        only after the write succeeded."""
+        result = await self.rpc("ordelo_wa_marketing_withdraw", p_sender=sender)
+        if not isinstance(result, dict) or result.get("result") != "withdrawn":
+            raise RuntimeError("Marketing withdrawal was not applied")
+        return bool(result.get("already"))
+
     async def status(self, sender: str, order_number: str | None, *, now: datetime | None = None) -> dict:
         rows = await self.rpc("ordelo_wa_status", p_sender=sender, p_order_number=order_number)
         if not rows:
@@ -206,6 +273,8 @@ class Progress:
                 has_pickup_timestamp = isinstance(raw_timing, dict) and raw_timing.get("pickup_at") is not None
                 # A dated pickup instant wins over the milestone's wall-clock time; an invalid one shows no time.
                 reply = label(row, pickup=timing.get("pickup_at") if has_pickup_timestamp else _wall(row))
+                contact = restaurant_contact(row.get("details"), row.get("restaurant_phone"))
+                payment = row.get("payment_state")
                 orders.append({
                     "order_number": row["order_number"],
                     "progress": f"{row['order_number']} · {reply}",
@@ -213,6 +282,12 @@ class Progress:
                     "state": row.get("state") if row.get("state") in _LABELS else None,
                     "mode": ("collection" if collection else "delivery") if isinstance(collection, bool) else None,
                     "timing": timing,
+                    **({"payment": {"state": payment, "wording": payment_wording(payment, row.get("state"))}}
+                       if payment in PAYMENT_STATE_WORDS else {}),
+                    **({"rider_pickup": "unknown"} if mode_is_delivery(collection) and "rider_picked_up_at" not in timing
+                       and row.get("state") == "on_its_way"
+                       else {}),
+                    **({"restaurant_contact": contact} if contact else {}),
                 })
             return {"orders": orders}
         return {"orders": [
@@ -235,9 +310,44 @@ class Progress:
         if handover:
             await self._handover(ticket, runner)
 
+    async def rider_location(self, ticket: str, runner: Any) -> None:
+        """Claim a fulfilled pin once, send it while holding its chat lock, note a success, then finish the ticket."""
+        try:
+            claim = await self.rpc("ordelo_wa_rider_location_claim", p_ticket=ticket)
+            if not isinstance(claim, dict) or claim.get("result") != "claimed":
+                return
+            from langchain_core.messages import AIMessage
+            from ordelo_wa_agent.graph import RunContext
+            from ordelo_wa_agent.rider_location import deliver_pin, pin_name, pin_note
+            from ordelo_wa_agent.runner import THREAD_ID
+            from ordelo_wa_agent.send import ThreadedSender
+
+            destination, thread_id = claim.get("destination"), claim.get("chat_thread_id")
+            if not isinstance(destination, str) or not THREAD_ID.fullmatch(str(thread_id)):
+                return
+            sent = False
+            async with runner.locked(destination):
+                state = await runner.snapshot(thread_id)
+                claim["reply_to_message_id"] = quote_for(state, claim.get("order_number"))
+                sent = await deliver_pin(claim, ThreadedSender(self.wa, state))
+                details = pin_name(claim)
+                if sent and details:
+                    _, taken_at, _ = details
+                    pins = dict(state.get("rider_pins") or {})
+                    pins[claim["order_number"]] = str(claim["observed_at"])
+                    await runner.run(
+                        RunContext(destination, thread_id), persist_only=True,
+                        message=AIMessage(content=pin_note(taken_at)),
+                        state_update_dict={"rider_pins": pins},
+                    )
+            await self.rpc("ordelo_wa_rider_location_finish", p_ticket=ticket, p_sent=sent)
+        except Exception as exc:
+            logger.warning("ordelo_wa: rider location wake failed error_type={}", type(exc).__name__)
+
     async def _order_event(self, ticket: str, runner: Any, claim: dict) -> bool:
         from langchain_core.messages import SystemMessage
         from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
+        from ordelo_wa_agent.messages import display_name
         from ordelo_wa_agent.runner import THREAD_ID
         from ordelo_wa_agent.send import ThreadedSender
 
@@ -245,13 +355,16 @@ class Progress:
         handover = False
         thread_id, sender = claim["chat_thread_id"], claim["destination"]
         try:
-            if not THREAD_ID.fullmatch(thread_id) or not PHONE.fullmatch(sender):
+            if not THREAD_ID.fullmatch(thread_id or "") or not PHONE.fullmatch(sender or ""):
                 return False
             async with runner.locked(sender):
                 state = await runner.snapshot(thread_id)
                 order_number = claim["order_number"]
                 orders = dict(state.get("linked_orders") or {})
                 version = claim["version"]
+                if await self._instructions_seen(runner, claim, state, sender, thread_id):
+                    accepted = True
+                    state = await runner.snapshot(thread_id)
                 if version <= orders.get(order_number, {}).get("version", 0):
                     return False
                 milestone = claim["milestone"]
@@ -261,8 +374,21 @@ class Progress:
                 if order_number not in pages and (url := await self.order_page_url(claim)):
                     pages[order_number] = url
                     updates["order_pages"] = pages
+                paid_start = bool(claim.get("thread_started") and milestone.get("state")
+                                  and milestone["state"] != "awaiting_payment")
                 if claim.get("thread_started"):
                     updates["welcomed"] = True
+                if paid_start:
+                    previous_name = None
+                    if claim.get("previous_thread_id"):
+                        try:
+                            previous = await runner.snapshot(claim["previous_thread_id"])
+                            previous_name = display_name(previous.get("wa_name"))
+                        except Exception as exc:
+                            logger.warning("ordelo_wa: previous thread name unavailable error_type={}", type(exc).__name__)
+                    if name := previous_name or display_name(claim.get("customer_name")):
+                        updates["wa_name"] = name
+                receipt_text = None
                 try:
                     receipt = await self.rpc("ordelo_wa_receipt_claim", p_ticket=ticket)
                 except Exception as exc:  # nothing was claimed or sent; the update still goes
@@ -278,7 +404,8 @@ class Progress:
                         else:
                             sent = await receipt_sender.send_message(to=sender, text=receipt_text)
                     except Exception as exc:  # ambiguous attempt (ADR 0006): no update follows, unconfirmed
-                        logger.warning("ordelo_wa: receipt send failed error_type={}", type(exc).__name__)
+                        logger.warning("ordelo_wa: receipt send refused or failed order={} error_type={}",
+                                       order_number, type(exc).__name__)
                         return False
                     updates.update(order_number=order_number, reply_to_msg_id=getattr(sent, "id", None))
                     await runner.run(RunContext(sender, thread_id), persist_only=True,
@@ -295,22 +422,36 @@ class Progress:
                 if event_keys:
                     history += f" Recorded events: {event_keys}."
                 if claim.get("thread_started"):
-                    history = f"{_order_start(claim)}. {history}"
-                sender_adapter = ThreadedSender(self.wa, state, event=True)
+                    history = f"{_order_start(claim, receipt_text, pages.get(order_number), paid=paid_start)}. {history}"
+                sender_adapter = ThreadedSender(self.wa, state, event=True, quote=quote_for(state, order_number))
                 context = RunContext(sender, thread_id, wa_client=sender_adapter,
                                      event={"order_number": order_number, "version": version,
-                                            "milestone": milestone} if claim["update_due"] else None)
+                                            "milestone": milestone, "order_started": paid_start} if claim["update_due"] else None)
                 if claim["update_due"]:
                     try:
-                        await runner.run(context, message=SystemMessage(content=history + " Call update_customer once with this wording unchanged."),
+                        instruction = ((" Greet once by name if known, acknowledge the payment and state the current status (not confirmed or"
+                                        " accepted before the restaurant accepts); call update_customer once.")
+                                       if paid_start else " Call update_customer once with this wording unchanged.")
+                        await runner.run(context, message=SystemMessage(content=history + instruction),
                                          state_update_dict=updates)
                     except Exception as exc:
                         logger.warning("ordelo_wa: event run failed error_type={}", type(exc).__name__)
                     if not sender_adapter.attempted:
-                        await sender_adapter.send_message(to=sender, text=text)
+                        fallback = text
+                        if paid_start:
+                            name = display_name(state.get("wa_name") or updates.get("wa_name"))
+                            fallback = f"Hi{', ' + name if name else ''}! {text}"
+                        try:
+                            await sender_adapter.send_message(to=sender, text=fallback)
+                        except Exception as exc:
+                            logger.warning("ordelo_wa: event send refused or failed order={} error_type={}",
+                                           order_number, type(exc).__name__)
+                            return False
                         await runner.run(RunContext(sender, thread_id), persist_only=True,
-                                         message=SystemMessage(content=f"Already sent to the customer: {text}"))
+                                         message=SystemMessage(content=f"Already sent to the customer: {fallback}"))
                     accepted = sender_adapter.returned
+                    if sender_adapter.attempted and not accepted:
+                        logger.warning("ordelo_wa: event send refused or failed order={}", order_number)
                 else:
                     await runner.run(context, message=SystemMessage(content=history), persist_only=True,
                                      state_update_dict=updates)
@@ -325,6 +466,35 @@ class Progress:
         finally:
             await self.rpc("ordelo_wa_order_event_finish", p_ticket=ticket, p_accepted=accepted)
         return handover
+
+    async def _instructions_seen(self, runner: Any, claim: dict, state: dict, sender: str, thread_id: str) -> bool:
+        """Phase 4: the rider acknowledged this order's updated delivery instructions. Sends ONE fixed line (no LLM)
+        quoting only this order's receipt, once per event_key (recorded in state, so a re-claim stays silent), and
+        records history. Returns True when the line was sent. A send failure is not recorded, so a retry may resend."""
+        from langchain_core.messages import SystemMessage
+        from ordelo_wa_agent.graph import RunContext
+        from ordelo_wa_agent.send import ThreadedSender
+
+        order_number = claim["order_number"]
+        done = list(state.get("instruction_acks") or [])
+        keys = [item.get("event_key") for item in claim.get("events") or []
+                if item.get("event_type") == INSTRUCTIONS_ACKNOWLEDGED
+                or str(item.get("event_key") or "").startswith(INSTRUCTIONS_ACKNOWLEDGED + ":")]
+        keys = [key or INSTRUCTIONS_ACKNOWLEDGED for key in keys]
+        fresh = [key for key in keys if f"{order_number}:{key}" not in done]
+        if not fresh:
+            return False
+        try:
+            await ThreadedSender(self.wa, state, quote=quote_for(state, order_number)).send_message(
+                to=sender, text=INSTRUCTIONS_SEEN)
+        except Exception as exc:
+            logger.warning("ordelo_wa: instruction acknowledgement send failed error_type={}", type(exc).__name__)
+            return False
+        done.extend(f"{order_number}:{key}" for key in fresh)
+        await runner.run(RunContext(sender, thread_id), persist_only=True,
+                         message=SystemMessage(content=f"Already sent to the customer: {INSTRUCTIONS_SEEN}"),
+                         state_update_dict={"instruction_acks": done[-50:]})
+        return True
 
     async def order_page_url(self, claim: dict) -> str | None:
         """The order-page URL on any claimed ticket once payment is complete (a state past awaiting_payment), so an

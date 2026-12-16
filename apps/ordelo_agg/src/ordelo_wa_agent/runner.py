@@ -1,4 +1,10 @@
-"""Peer graph execution on the OrdeloAgent thread allocator and Postgres checkpointer."""
+"""Peer graph execution on the OrdeloAgent thread allocator and Postgres checkpointer.
+  Functions/Classes
+    . ThreadDatabase, GraphRunner
+  Key Functions:
+    . GraphRunner.customer_turn - supplies the inbound WhatsApp message id to customer-scoped tools
+    . ThreadDatabase.owned_thread_status - reads the stored owner and active flag for operator inspection
+"""
 
 import asyncio
 import re
@@ -16,19 +22,20 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from restaurant_agent_runtime.rest_agent.agent_runner import _repair_malformed_tool_call_tail
 
 from ordelo_wa_agent.graph import (
-    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, in_progress, open_order,
+    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, in_progress, open_order, tracked_order,
 )
 from ordelo_wa_agent.menu_navigation import MENU_TITLES, MenuCallback
 from ordelo_wa_agent.messages import display_name
-from ordelo_wa_agent.send import ThreadedSender
+from ordelo_wa_agent.send import ThreadedSender, quote_for
 from ordelo_wa_agent.operator_commands import DEBUG, RESET, RESET_DONE, RESET_REFUSED, debug_text
 
 CONSENT_STALE_MSG = "Call tool `capture_marketing_consent`: this inactive chat is due for the marketing question."
+TURN_FAILED = "Sorry, something went wrong on our side. Please try again in a moment."
 THREAD_ID = re.compile(r"ORDELO_WA-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 class ThreadDatabase:
-    """Calls the existing OrdeloAgent thread and marketing-consent RPCs."""
+    """Calls the OrdeloAgent thread and consent RPCs and reads thread ownership."""
 
     def __init__(self, pool_provider: Callable[[], Awaitable[Any]]) -> None:
         self.pool = pool_provider
@@ -46,14 +53,23 @@ class ThreadDatabase:
         result = await self.call("SELECT public.ordelo_wa_thread_current(%s)", (sender,))
         return result.get("thread_id") if result.get("result") == "active" else None
 
+    async def owned_thread_status(self, thread_id: str) -> bool | None:
+        """True for active, False for closed, and None for a missing or foreign thread."""
+        return await self.call(
+            "SELECT (SELECT is_active FROM public.thread WHERE thread_id = %s AND agent = 'ORDELO_WA')",
+            (thread_id,),
+        )
+
     async def entry_destination(self, token_hash: str) -> str | None:
         """The phone number of a shopping link's entry (expired or not), or None; see ordering/ordelo_wa_entry.sql."""
         return await self.call("SELECT public.ordelo_wa_entry_destination(%s)", (token_hash,))
 
     async def stale(self, thread_id: str, sender: str) -> str | None:
+        """'idle_cap', 'idle' or None. The idle test is the stale job's own predicate (idle timeout plus checkout grace,
+        OrdeloAgent agent_threads/ordelo_wa_threads.sql ordelo_wa_thread_close_due), so job and recheck agree."""
         return await self.call(
             "SELECT (SELECT CASE WHEN last_access_dtts <= CURRENT_TIMESTAMP - interval '24 hours' THEN 'idle_cap' "
-            "WHEN last_access_dtts < CURRENT_TIMESTAMP - make_interval(mins => public.ordelo_wa_stale_minutes()) "
+            "WHEN public.ordelo_wa_thread_close_due(thread_id, recipient) "
             "THEN 'idle' END FROM public.thread WHERE thread_id = %s AND recipient = %s "
             "AND agent = 'ORDELO_WA' AND is_active IS TRUE)",
             (thread_id, sender),
@@ -124,6 +140,7 @@ class GraphRunner:
                             callback=None, callback_context=None, menu_callback: MenuCallback | None = None,
                             check_status: bool = False, check_order: str | None = None):
         now = self.services.clock().astimezone(UTC)
+        context = None
         try:
             async with self.locked(sender):
                 if callback or menu_callback or check_status or (pin is not None and callback_context):
@@ -142,15 +159,39 @@ class GraphRunner:
                 elif menu_callback:
                     content = f"[{MENU_TITLES[menu_callback.action]} selected]"
                 elif check_status:
-                    content = "[Check status selected]"
+                    content = f"[Check status selected: {check_order}]" if check_order else "[Check status selected]"
+                context = RunContext(
+                    sender, thread_id, now=now, callback=callback, callback_context=callback_context,
+                    menu_callback=menu_callback, check_status=check_status, check_order=check_order,
+                    message_id=message_id, **fields)
                 await self.run(
-                    RunContext(sender, thread_id, now=now, callback=callback, callback_context=callback_context,
-                               menu_callback=menu_callback, check_status=check_status, check_order=check_order, **fields),
+                    context,
                     message=HumanMessage(content=content, id=message_id), wa_name=display_name(wa_name),
                     state_update_dict=None if callback or menu_callback or check_status else {"consent_prompt_until": 0},
                 )
+                if check_status and not context.wa_client.attempted:
+                    # Model failures and empty model responses must not strand a fresh thread silently.
+                    state = await self.snapshot(thread_id)
+                    result, updates = await self.services.status(context, state, check_order, all_orders=True)
+                    orders = result.get("orders") or []
+                    if len(orders) > 1:
+                        await self.services.status_choices(context, "Which order do you mean?", orders)
+                    elif orders:
+                        await self.services.text_reply(context, {**state, **updates}, orders[0]["progress"])
+                    else:
+                        updates.update(await self.services.menu(context, state))
+                    await self.run(RunContext(sender, thread_id), persist_only=True, state_update_dict=updates)
         except Exception as exc:
             logger.warning("ordelo_wa: customer turn failed error_type={}", type(exc).__name__)
+            # Send one honest fallback unless this turn already tried to send (an ambiguous attempt may have
+            # reached the customer). A failed fallback is logged and never raised.
+            # A STOP / opt-out turn stays silent on failure (the customer asked us to stop messaging).
+            if not getattr(getattr(context, "wa_client", None), "attempted", False) and not getattr(
+                    context, "stop_scope", False):
+                try:
+                    await self.services.wa.send_message(to=sender, text=TURN_FAILED)
+                except Exception as fallback_exc:
+                    logger.warning("ordelo_wa: fallback reply failed error_type={}", type(fallback_exc).__name__)
 
     async def operator_command(self, sender: str, name: str):
         """/reset or /debug: answered outside the graph, never recorded, never allocates a thread."""
@@ -211,7 +252,11 @@ class GraphRunner:
         updates = dict(state_update_dict or {})
         state = (await graph.aget_state(config)).values
         if context.wa_client is None:
-            context.wa_client = ThreadedSender(self.services.wa, {**state, **updates}, event=bool(context.event))
+            merged = {**state, **updates}
+            # B5: ordinary replies quote only the receipt of the one order this chat is tracking.
+            order = tracked_order(merged) if merged.get("linked_orders") else merged.get("order_number")
+            context.wa_client = ThreadedSender(self.services.wa, merged, event=bool(context.event),
+                                               default_quote=quote_for(merged, order))
         if wa_name is not None:
             updates["wa_name"] = wa_name
         if message is not None:

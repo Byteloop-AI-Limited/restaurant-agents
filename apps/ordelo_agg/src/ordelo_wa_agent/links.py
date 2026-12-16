@@ -18,7 +18,6 @@ class OrderingLink:
     url: str
     destination: Literal["town", "picker", "hint", "postcode_picker"]
     town: CatalogueTown | None = None
-    note: str = ""
 
     def menu_line(self) -> str:
         if self.destination == "town":
@@ -45,8 +44,8 @@ class OrderingLinks:
             url = await self._storefront.link(town.town_slug if town else None)
             if hint:
                 url = f"{url}&hint={hint}"
-            url, note = await self.with_entry(url, sender)
-            return OrderingLink(url, destination, town, note)
+            url = await self.with_entry(url, sender)
+            return OrderingLink(url, destination, town)
         except Exception as exc:
             logger.warning("ordelo_wa: storefront link unavailable error_type={}", type(exc).__name__)
             return None
@@ -65,7 +64,7 @@ class OrderingLinks:
             return None
         return token if stored is True else None
 
-    async def with_entry(self, url: str, sender: str) -> tuple[str, str]:
+    async def with_entry(self, url: str, sender: str) -> str:
         """Add this chat's entry token so the order it leads to gets updates here; on failure, the plain link."""
         token = secrets.token_urlsafe(32)
         try:
@@ -75,7 +74,7 @@ class OrderingLinks:
             ).execute().data)
         except Exception as exc:
             logger.warning("ordelo_wa: entry link unavailable error_type={}", type(exc).__name__)
-            return url, ""
+            return url
         if stored is not True:
-            return url, ""
-        return f"{url}&entry={token}", messages.UPDATES_NOTE
+            return url
+        return f"{url}&entry={token}"

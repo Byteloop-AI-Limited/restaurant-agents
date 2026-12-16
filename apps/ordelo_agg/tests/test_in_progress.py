@@ -7,7 +7,6 @@ import pytest
 
 from ordelo_wa_agent import messages
 from ordelo_wa_agent.graph import PROMPT, RunContext, order_record
-from ordelo_wa_agent.progress import STOP_LINE
 
 from test_app import BASE, PHONE, FakeModel, build, call, deliver, runner
 from test_conversation import ORDER, ClaimDb, event, state, wake
@@ -141,7 +140,9 @@ async def test_welcome_with_open_menu_is_refused_for_a_collection_order():
                     state_update_dict={"retain_thread": True, "linked_orders": orders})
     await deliver(app, wa, "Show me the menu")
     sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya!\n") and "Tap Open menu" not in sent["text"]
+    assert sent["text"].startswith("Hi, Priya! I’m Ordelo’s AI assistant")
+    assert "You can ask me how your order is getting on." in sent["text"]
+    assert "Tap Open menu" not in sent["text"]
     assert sent["text"].endswith(messages.ORDER_IN_PROGRESS.format(mode="collection"))
     assert [button.title for button in sent["buttons"]] == ["Check status"]
     assert not [name for name, _ in db.requests if name in MENU_RPCS]
@@ -160,7 +161,7 @@ async def test_order_page_makes_replies_track_order_cards():
     update = o.wa.sent[o.before - 1]
     # Q6: an update is plain threaded text written by the model; Track order and STOP are only on the payment receipt.
     assert update["text"] == EVENT_UPDATE and "url" not in update and "buttons" not in update
-    assert STOP_LINE not in update["text"]
+    assert "STOP" not in update["text"]
     assert (await state(o.app))["order_pages"] == {ORDER: PAGE}
     await deliver(o.app, o.wa, "Any news?", mid="w2")
     reply = o.wa.sent[-1]
@@ -170,18 +171,18 @@ async def test_order_page_makes_replies_track_order_cards():
     assert (refusal["text"], refusal["url"], refusal["button"]) == (DELIVERY_REFUSAL, PAGE, "Track order")
 
 
-async def test_check_status_tap_is_a_track_order_card():
+async def test_check_status_tap_is_a_model_status_reply():
     from ordelo_wa_agent.graph import button_payload
 
-    o = await open_order(town="orpington")
+    o = await open_order(call("order_status", all_orders=True),
+                         call("send_options", text="The order is preparing."), town="orpington")
     o.db.status = [{"order_number": ORDER, "state": "preparing", "collection": False, "pickup": "18:40"}]
     update = SimpleNamespace(id="check", from_user=SimpleNamespace(wa_id=PHONE),
                              data=button_payload("/OrdeloOption", label="Check status"), reply_to_message=None)
     await o.inbound.callback(o.wa, update)
     sent, = o.wa.sent[o.before:]
     sent.pop("_id", None)
-    assert sent == {"to": PHONE, "text": f"{ORDER} · The restaurant is preparing your food. The rider will collect it from the restaurant at 18:40 UK time.",
-                    "url": PAGE, "button": "Track order"}
+    assert sent == {"to": PHONE, "text": "The order is preparing."}
 
 
 async def test_terminal_order_releases_the_guard():
@@ -192,8 +193,17 @@ async def test_terminal_order_releases_the_guard():
 
 
 def test_prompt_carries_the_style_and_in_progress_rules():
-    assert "While an order is open, never offer a menu or start another order" in PROMPT
-    for rule in ("one or two short sentences", "Never\nexplain why", "Never describe internals",
-                 "I don't have an arrival time yet.", "Never\nmention riders or delivery for collection orders"):
+    assert "While an order is open, never send a menu link or start, switch, copy or transfer an order" in PROMPT
+    for rule in ("warm, concise British English", "Never describe internals",
+                 "I don't have an arrival time yet.", "Never mention riders or delivery for collection orders"):
         assert rule in PROMPT, rule
     assert "Say when an arrival estimate is unavailable" not in PROMPT
+
+
+def test_customer_copy_never_mentions_stop():
+    from ordelo_wa_agent import messages, progress
+
+    assert "STOP" not in progress.PRIVATE_LINK.format(order="ORD-1")
+    assert "Anyone with this link" in progress.PRIVATE_LINK
+    assert "STOP" not in messages.WELCOME_UPDATES
+    assert not hasattr(messages, "UPDATES_NOTE") and not hasattr(progress, "STOP_LINE")

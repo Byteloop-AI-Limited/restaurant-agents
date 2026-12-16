@@ -6,9 +6,9 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import SystemMessage
 
-from ordelo_wa_agent import messages
+from ordelo_wa_agent import messages, progress
 from ordelo_wa_agent.graph import WELCOME_SEED
-from ordelo_wa_agent.progress import CODE, NO_ACCESS
+from ordelo_wa_agent.progress import CODE
 from restaurant_agent_runtime.rest_agent.agent_wa_senders import CallbackButtonData
 
 from test_app import BASE, PHONE, FakeModel, build, call, deliver
@@ -131,7 +131,7 @@ async def test_finder_flag_lasts_one_turn():
     assert [button.title for button in wa.sent[-1]["buttons"]] == ["Open menu"]
 
 
-async def test_no_access_check_status_button_sends_the_finder_card():
+async def test_no_access_check_status_button_sends_menu_choices():
     db, model = ClaimDb(), FakeModel(call("send_welcome_message"))
     app, wa = build(db=db, model=model)
     await deliver(app, wa, "Hi")
@@ -139,14 +139,14 @@ async def test_no_access_check_status_button_sends_the_finder_card():
     update = SimpleNamespace(id="tap", from_user=SimpleNamespace(wa_id=PHONE, name="Priya"), data=data,
                              reply_to_message=SimpleNamespace(message_id="wamid.sent1"))
     await app.state.ordelo_wa_runtime.inbound.callback(wa, update)
-    assert wa.sent[-1] == {"to": PHONE, "text": NO_ACCESS, "url": FINDER, "button": "Find order"}
-    assert len(model.inputs) == 1
+    assert [button.title for button in wa.sent[-1]["buttons"]] == ["Share location", "Browse towns"]
+    assert len(model.inputs) == 2
 
 
-async def test_opt_out_sent_with_a_token_still_reaches_confirm_stop():
-    db, model = RedeemDb(check=False), FakeModel(call("confirm_stop", scope="order"))
+async def test_opt_out_sent_with_a_token_still_stops_after_the_token_outcome():
+    db, model = RedeemDb(check=False), FakeModel()
     app, wa = build(db=db, model=model)
     await deliver(app, wa, f"Stop my updates ORDELO-ME-{TOKEN}")
     assert wa.sent[0] == {"to": PHONE, "text": messages.TOKEN_INVALID}
-    assert [button.title for button in wa.sent[1]["buttons"]] == ["Yes", "No"] and len(wa.sent) == 2
-    assert len(model.inputs) == 1
+    assert wa.sent[1]["text"] == progress.STOP and "STOP" not in str(wa.sent[1].get("buttons"))
+    assert db.stops == ["ordelo_wa_stop"] and len(wa.sent) == 2 and model.inputs == []

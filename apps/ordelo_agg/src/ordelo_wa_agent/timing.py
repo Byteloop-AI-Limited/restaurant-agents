@@ -33,6 +33,13 @@ class OrderTiming(TypedDict, total=False):
     pickup_estimate_status: Literal["upcoming", "due_now", "passed"]
     pickup_estimate_kind: Literal["collection", "restaurant_pickup"]
     arrival_eta_available: Literal[False]
+    rider_picked_up_at: str
+    minutes_since_pickup: int
+    long_since_pickup: Literal[True]
+
+
+# A delivery this long after the approximate pickup, still not delivered, gets an acknowledgement + restaurant contact.
+LONG_SINCE_PICKUP_MINUTES = 30
 
 
 def _as_utc(instant: datetime) -> datetime:
@@ -178,6 +185,16 @@ def order_timing(row: Mapping, now: datetime) -> OrderTiming:
 
     if collection is False and state in _ACTIVE_STATES:
         facts["arrival_eta_available"] = False
+
+    if collection is False:
+        # SQL supplies min(occurred_at) of food_collected; occurred_at is insert time, so it is only approximate.
+        picked = _timestamp(raw.get("rider_picked_up_at"))
+        if picked is not None and picked <= now and (placed is None or placed <= picked):
+            facts["rider_picked_up_at"] = uk_time(picked, now)
+            minutes = floor((now - picked).total_seconds() / 60)
+            facts["minutes_since_pickup"] = minutes
+            if state == "on_its_way" and minutes >= LONG_SINCE_PICKUP_MINUTES:
+                facts["long_since_pickup"] = True
 
     pickup = _timestamp(raw.get("pickup_at"))
     if (state in PICKUP_ESTIMATE_STATES and isinstance(collection, bool)

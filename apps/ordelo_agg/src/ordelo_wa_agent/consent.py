@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 ACTION = "/OrdeloSelectConsent"
 VERSION = 1
 QUESTION = "Would you like to receive marketing messages from Ordelo?"
-YES_ACK = "Thanks. We'll send you Ordelo offers and news. Reply STOP at any time to stop them."
+YES_ACK = "Thanks. We'll send you Ordelo offers and news. If you ever don't want them, just tell us."
 NO_ACK = "Understood. We won't send Ordelo marketing updates."
 EXPIRED = "That choice has expired, so nothing was changed."
 PROMPT_TTL_MINUTES = 60

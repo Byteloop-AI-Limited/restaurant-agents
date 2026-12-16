@@ -28,6 +28,17 @@ This runs `fly deploy . --config apps/ordelo_agg/fly.toml --build-arg APP_PACKAG
 Point the Ordelo number's webhook at this app by hand, for this number only. Check `GET /healthz` and
 `GET /identity` (`{"app":"ORDELO_WA","waba_namespace":"ordelo_wa"}`).
 
+## Unpaid checkout and inactivity release (14 Dec 2026)
+
+Apply the OrdeloAgent SQL before deploying the peer that calls the new close-due
+predicate. That SQL was applied live at about 18:05 UTC; it is ahead of the
+committed files. The updated peer was verified locally but Fly `ordelo-wa-agg`
+still runs the old code: deploy the peer to complete the release. The old peer
+is SQL-compatible but can retain an unpaid order already in an active chat and
+block its menu, lacks the order-started greeting, and can return the generic
+Check status button. See [ADR-0033](../../docs/adr/0033-ordelo-unpaid-checkouts-not-chat-orders.md)
+and the [run report](../../../OrdeloAgent/docs/releases/verify-test-order-local-setup-2026-12-14-ordelo-wa-unpaid-checkout.md).
+
 ## WhatsApp public hold
 
 Set `ORDELO_WA_HOLD` in the Ordelo WhatsApp peer's process environment.
@@ -76,13 +87,22 @@ Use a fresh campaign key for another measured hold. Restrict access to
 individual numbers and names and agree retention with the database owner.
 
 The app and WhatsApp webhook must stay reachable to send the card. Hold mode
-intercepts public inbound messages and card taps, including STOP and Check
-status. Outbound order-event wakes and storefront ordering run independently.
+intercepts public inbound messages and card taps, including withdrawal requests
+(such as "no more offers", "stop updates" or a bare STOP) and Check status, while
+outbound order-event wakes and storefront ordering continue. So withdrawal does not
+work during a hold; check it with the hold switched off (ADR-0035).
 See [ADR-0032](../../docs/adr/0032-ordelo-wa-prelaunch-guard.md).
 
 ## Database access
 
-Since the conversation release the peer also opens a direct Postgres pool (`sbase_ordelo_db_uri`, the same `PgSetting` as the REST client) for its conversation threads and LangGraph checkpoints. The Fly app must be able to reach that DSN. Without it no conversation runs: the graph cannot allocate a thread or checkpoint, nothing is sent and each turn logs `customer turn failed`. Apply `OrdeloAgent ordelo_datamodels/agent_threads/ordelo_wa_threads.sql` and `thread_management/thread_recipient_width.sql` before deploying this image.
+The peer opens a direct Postgres pool (`sbase_ordelo_db_uri`, the same
+`PgSetting` as the REST client) for chat threads and LangGraph checkpoints.
+The Fly app must be able to reach that DSN. Without it the graph cannot
+allocate a thread or checkpoint. A failed customer turn can log
+`customer turn failed` and send the runner's retry message, but cannot answer
+from the conversation. Apply OrdeloAgent's
+`ordelo_datamodels/agent_threads/ordelo_wa_threads.sql` and
+`thread_management/thread_recipient_width.sql` before deploying this image.
 
 ## Run locally
 
@@ -90,10 +110,38 @@ Since the conversation release the peer also opens a direct Postgres pool (`sbas
 scripts/run-agent.sh --app ordelo_agg   # port 3101; use another port if a restaurant app is running
 ```
 
+## Inspect a saved WhatsApp thread
+
+In the peer's [local Swagger](http://localhost:3101/docs), execute
+`GET /thread-hooks/debug-state-by-thread` with the full `ORDELO_WA-<uuid>`.
+The route requires a direct loopback request and returns `404` through the
+public tunnel.
+The JSON response includes the active flag and the latest saved graph state,
+including saved messages. A thread with a row and no checkpoint has an empty
+state. Unknown IDs and IDs owned by another app return `404`.
+
 ## Disable and roll back
 
-**Version guard.** For full-release rollout, mixed versions or an unknown manifest, follow [full-release cutover and mixed-version recovery](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#cutover-and-mixed-version-recovery). A previous image is eligible only if the manifest proves both STOP effects and compatible grants, quote guards and payment ownership across the restored routes. If no dual-STOP-capable path is available, isolate both Meta ingress and outbound wakes and record opt-out unavailability. Keep the member command unregistered and denied on restore.
+**Version guard.** For full-release rollout, mixed versions or an unknown manifest, follow [full-release cutover and mixed-version recovery](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#cutover-and-mixed-version-recovery). A previous image is eligible only if the manifest proves both withdrawal effects (order-only `ordelo_wa_stop` and `ordelo_wa_dual_stop`) and compatible grants, quote guards and payment ownership across the restored routes. The pre-ADR-0035 image still advertises STOP and handles it with its Yes/No card, so it is a valid rollback; keep `ordelo_wa_marketing_withdraw`, `ordelo_wa_stop` and `ordelo_wa_dual_stop` and all suppression records in place. If no dual-STOP-capable path is available, isolate both Meta ingress and outbound wakes and record opt-out unavailability. Keep the member command unregistered and denied on restore.
 The instructions below apply only to a verified ADR-0029 (graph) deployment and matching SQL, grants and callers. The [dated operations runbook](../../../OrdeloAgent/docs/ordelo-wa-operations.md#3-stop-sends) uses the old `ordelo_wa_stop`, which stops order updates only.
+
+### Release order for the STOP retirement (ADR-0035)
+
+1. Apply OrdeloAgent `notifications/ordelo_wa_consent.sql` (adds `ordelo_wa_marketing_withdraw`, granted to
+   `service_role`) **before** the peer deploy; the new peer calls it.
+2. Deploy the peer.
+3. Deploy the storefront (STOP copy removed from the checkout hint and order-status panel).
+
+Rollback: redeploy the previous peer image (its STOP card still works) and the previous storefront; no SQL
+rollback. Roll back application builds independently of consent records.
+
+Withdrawal behaviour: a clear "no more offers" request calls `ordelo_wa_marketing_withdraw` (marketing only;
+order updates continue) without the model. "Stop updates" or "unsubscribe from updates" calls `ordelo_wa_stop` directly
+(order updates only, including expiry of private order-page grants). "Stop all messages" calls
+`ordelo_wa_dual_stop` directly. A bare STOP or "unsubscribe" gets a plain-language question and no write; a short answer straight after it ("offers", "updates", "all") acts without the model. Paraphrases use the
+model tool `withdraw_marketing`. Acknowledgements follow a successful write. Nothing advertises STOP, and
+`send.drop_stop_instructions` strips any "reply STOP" sentence. Cards issued before the release are still
+honoured; remove that callback and the `runner.py` `pending_stop` guard after 24 hours and the rollback window.
 
 Point the Ordelo number's webhook away from this app. Roll back with `fly deploy` of the previous image.
 Outbound sends have no config switch (owner, 7 December 2026). For an immediate pause without a deploy, use the emergency
@@ -111,14 +159,49 @@ background) and order details at `POST /details-wake` (`X-Ordelo-Details`). The 
 service-role RPC (`ordelo_wa_order_event_claim` / `_finish`, `ordelo_wa_rich_claim`, `ordelo_wa_private_link_claim`,
 `ordelo_wa_handover_claim`); only the claim supplies the destination and the exact linked chat thread.
 `/progress-wake` and `/conversation-idle-wake` no longer exist.
-The request carries no customer data. The peer sends only progress and pickup estimates using the same
-WhatsApp client as the shopping reply. The order-event, details, saved-details and entry-status paths need no additional secret.
+The wake request carries no customer data. On order-event wakes the peer sends
+claimed receipts, due progress (including pickup estimates) and fixed rider
+acknowledgements using the same WhatsApp client as the shopping reply. The
+order-event, details, saved-details and entry-status paths need no additional secret.
 
 Progress is live for every web order once deployed (no switch). Saved details (S1a): a message carrying
 `ORDELO-ME-<token>` from a checkout page is claimed with `ordelo_wa_profile_check_claim`, and the peer replies in that
 chat with a 6-digit code (never logged); OrdeloAgent `ordering/ordelo_wa_profile.sql` owns the rules and limits.
 A provider acceptance is not evidence of delivery. The peer does not retry an ambiguous send.
 
+
+## WhatsApp support release
+
+Before deploying the peer, have the OrdeloAgent owner apply and verify:
+
+1. [`migrations/restaurant_public_phone.sql`](../../../OrdeloAgent/ordelo_datamodels/migrations/restaurant_public_phone.sql)
+   for `restaurant_master.public_phone`. Check the public numbers for the
+   restaurants being launched.
+2. The matching [`notifications/order_progress.sql`](../../../OrdeloAgent/ordelo_datamodels/notifications/order_progress.sql)
+   and [`notifications/ordelo_wa_progress.sql`](../../../OrdeloAgent/ordelo_datamodels/notifications/ordelo_wa_progress.sql)
+   for the updated `ordelo_wa_status` pickup, payment and contact fields.
+3. [`notifications/ordelo_wa_support_case.sql`](../../../OrdeloAgent/ordelo_datamodels/notifications/ordelo_wa_support_case.sql)
+   and [`ordering/rider_instruction_update.sql`](../../../OrdeloAgent/ordelo_datamodels/ordering/rider_instruction_update.sql)
+   with their service-role grants.
+
+Deploy the matching OrdeloAgent support routes and rider acknowledgement
+handler before the peer. The peer calls `ordelo_wa_support_raise` and
+`rider_instruction_save`; SQL queues the ticketed POSTs to OrdeloAgent's
+`/customer-support/overwatch-alert` and `/customer-support/rider-instructions`.
+Confirm the database's existing `ORDELO_APP_URL` points to that deployment.
+An RPC success does not prove the alert or instruction reached its recipient.
+See the [support flow](../../docs/ordelo_whatsapp_support.md).
+
+### Rider location (14 Dec 2026)
+
+Apply [`rider_location/wa_location.sql`](../../../OrdeloAgent/ordelo_datamodels/rider_location/wa_location.sql)
+(the `ordelo_wa` requester and `wa_location_demand`) and
+[`rider_location/ordelo_wa_rider_location.sql`](../../../OrdeloAgent/ordelo_datamodels/rider_location/ordelo_wa_rider_location.sql),
+then deploy OrdeloAgent (`/customer-support/rider-location`, the wake on
+fulfilment and the sweep re-wake), then the peer. The peer adds
+`POST /rider-location-wake` (header `X-Ordelo-Location: <ticket uuid>`, 204,
+processed in the background); OrdeloAgent reaches it through
+`ORDELO_WA_APP_URL`. Applied to live on 14 Dec 2026.
 
 ## Planned coordinated release
 
@@ -141,7 +224,10 @@ Apply `ordering/ordelo_wa_entry.sql` before deploying this route.
 
 This guide describes the ADR-0029 graph peer. For the next deployment, use the [cross-project implementation and release plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md) to align the peer image, SQL contracts, backend, storefront and payment configuration. Record the actual revisions and approved disable/restore controls in the [release manifest](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#revision-manifest-and-preflight).
 
-The peer maintainer records the selected model, scoped credential reference and measured runtime limits. The storefront owner records the public storefront origin and read contract. The release lead sets and verifies greeting, follow-up and fallback thresholds and zero scope violations. Use the [proposed starting values in master §1](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md#1-extend-the-existing-peer-entrypoint). Without model settings customer turns fail as in SFCS (no fixed reply); the STOP Yes/No card and order-event and details wakes still run.
+The peer maintainer records the selected model, scoped credential reference and measured runtime limits. The storefront owner records the public storefront origin and read contract. The release lead sets and verifies greeting, follow-up and fallback thresholds and zero scope violations. Use the [proposed starting values in master §1](../../../OrdeloAgent/plans/ordelo-wa-conversation/technical-implementation.md#1-extend-the-existing-peer-entrypoint). Without model settings, ordinary model replies are unavailable; clear withdrawal requests, the
+bare-STOP clarification and order-event and details wakes still run. The runner's retry
+message is only for an exception that escapes the turn before a send attempt,
+not for a model error handled in the graph.
 
 Membership work is limited to the provider-neutral schema, verified-principal and authorization contracts, and offline checks. The candidate has no member issuer, email/SMTP dependency, member traffic, buyer cookies or history collection. Keep `member.challenge.claim` off the dispatcher and deny it even with a valid signature. [G7 boundary](../../../OrdeloAgent/plans/ordelo-wa-conversation/release-readiness.md#membership-preparation-and-g7)
 
@@ -149,17 +235,22 @@ Membership work is limited to the provider-neutral schema, verified-principal an
 
 The peer follows the SFCS agent pattern. The webhook handler (`inbound.py`) only validates the inbox, sender and
 message id, dedupes, and passes updates admitted to the conversation and their WhatsApp display names into the graph (`graph.py`, run by
-`runner.py` on `ordelo_wa_thread_for_turn` threads with `AsyncPostgresSaver`). Every message, STOP included, is
+`runner.py` on `ordelo_wa_thread_for_turn` threads with `AsyncPostgresSaver`). Every message, withdrawal requests included, is
 recorded in the thread. A new thread is seeded with `Call tool send_welcome_message`; the model sends one welcome
 card ("Hi, <name>! Welcome to Ordelo.", the answer to the first message, Open menu). There is no deterministic welcome
-fallback. Replies go through action tools (menu link, up to 3 buttons, list, Yes/No); facts come from lookup tools
-(towns, restaurants, menu search, hours, eligibility, order status). In the conversation flow, STOP gets a
-Yes/No card even during a model outage. Only Yes runs the opt-out. ORDELO-INV/ME tokens go straight to their tool out of band.
+fallback. The graph can send text or use reply tools (menu link, up to three
+buttons, list, Yes/No). Facts come from lookup tools (towns, restaurants, menu
+search, hours, eligibility and order status). Withdrawal is routed by intent and
+acts without the model (ADR-0035; no STOP card is issued). ORDELO-INV/ME tokens go straight to their tool out of band.
 
-Order events update the linked order's checkpoint without a model call. The claim resolves the subscription
-destination to the current ORDELO_WA thread and starts one if needed. Order-started threads begin with order
-context and skip the welcome. The peer sends the update text when `update_due` is true. Rich details, private
-links and handover claims resolve their destination the same way.
+The order-event claim resolves the subscription destination to the current
+ORDELO_WA thread and starts one if needed. Order-started threads skip the
+welcome. The peer sends a claimed receipt directly. For a due update the graph
+uses only `update_customer`; if no send was attempted, the peer sends fixed
+progress wording. An event with no due update is recorded without the model.
+A rider acknowledgement can send its own fixed line, quoting only that order's
+stored receipt if available. Rich details, private links and handover claims
+resolve their destination the same way.
 
 The latest root checkpoint's `retain_thread` stays true while a linked order is open. Stale candidates arrive
 from `job_terminate_stale_active_threads_new()` at `POST /thread-hooks/ORDELO_WA/terminate-stale-active-threads`

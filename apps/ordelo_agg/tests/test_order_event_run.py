@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
 from ordelo_wa_agent import graph as graph_module
 from ordelo_wa_agent.graph import RunContext, order_record
-from ordelo_wa_agent.progress import STOP_LINE, TRACK_BUTTON
+from ordelo_wa_agent.progress import TRACK_BUTTON
 
 from test_app import BASE, PHONE, FakeModel, build, call, deliver, runner
 from test_conversation import ORDER, ClaimDb, event, state
@@ -18,7 +18,6 @@ PAGE = f"{BASE}/town/orpington/orders/{ORDER}"
 FINDER = f"{BASE}/orders/find"
 TOKEN = "K" * 43
 UPDATE = "The restaurant is preparing your food."
-STOP_REMINDER = "Use the Yes or No buttons on the stop request to choose whether updates continue."
 RECEIPT = {
     "order_number": ORDER, "restaurant": "Burger Nation", "mode": "delivery", "kind": "full",
     "state": "waiting_for_restaurant", "authorised_at": "2026-12-08T18:00:00Z",
@@ -94,13 +93,13 @@ async def test_payment_event_sends_the_receipt_once_then_a_threaded_update():
     receipt, update = c.wa.sent
     assert (receipt["url"], receipt["button"]) == (PAGE, TRACK_BUTTON) and "reply_to_message_id" not in receipt
     text = receipt["text"]
-    assert text.startswith(f"Order {ORDER}\nBurger Nation\nDelivery\n") and text.endswith(STOP_LINE)
+    assert text.startswith(f"Order {ORDER}\nBurger Nation\nDelivery\n") and "STOP" not in text
     assert "2 × Cheese Burger  –  £15.00" in text and "No onion" in text
     assert "Service charge: £0.99" in text and "Delivery fee: £2.50" in text and "Small order fee" not in text
     assert "Payment received (hold placed): £22.39" in text and "charged" not in text.lower()
     assert update == {"to": PHONE, "text": "We're waiting for the restaurant to accept your order.",
                       "reply_to_message_id": "wamid.sent1"}
-    assert STOP_LINE not in update["text"]
+    assert "STOP" not in update["text"]
     snapshot = await state(c.app)
     assert (snapshot["order_number"], snapshot["reply_to_msg_id"]) == (ORDER, "wamid.sent1")
     assert f"Payment receipt sent: {text}" in system_texts(snapshot)
@@ -240,12 +239,12 @@ async def test_version_replay_changes_nothing():
     assert [name for name, _ in c.db.requests].count("ordelo_wa_receipt_claim") == 1
 
 
-async def test_pending_stop_appends_the_reminder_to_event_sends_only():
+async def test_pending_stop_adds_nothing_to_event_sends():
     pending = {"scope": "order", "context": "wamid.stop", "expires": time.time() + 600, "yes": "y", "no": "n"}
     c = await chat(call("update_customer", message=UPDATE), call("send_options", text="Still cooking."),
                    seed={"pending_stop": pending})
     await fire(c, 1)
-    assert c.wa.sent[-1]["text"] == f"{UPDATE}\n{STOP_REMINDER}"
+    assert c.wa.sent[-1]["text"] == UPDATE
     await deliver(c.app, c.wa, "Any news?", mid="w2")
     assert c.wa.sent[-1]["text"] == "Still cooking."
 
@@ -264,7 +263,7 @@ async def test_invitation_after_payment_sends_exactly_one_receipt():
     await deliver(c.app, c.wa, f"Get updates ORDELO-INV-{TOKEN}")
     receipt, = c.wa.sent
     assert (receipt["url"], receipt["button"]) == (FINDER, "Find order")  # no checkout town: the order finder
-    assert "Payment received (hold placed): £22.39" in receipt["text"] and receipt["text"].endswith(STOP_LINE)
+    assert "Payment received (hold placed): £22.39" in receipt["text"] and "STOP" not in receipt["text"]
     snapshot = await state(c.app)
     assert (snapshot["order_number"], snapshot["reply_to_msg_id"]) == (ORDER, "wamid.sent1")
     assert snapshot["retain_thread"] is True and c.model.inputs == []

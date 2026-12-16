@@ -20,12 +20,13 @@ does not claim ownership of external systems' private models.
 - [Service-hours model](../../packages/restaurant-agent-runtime/src/restaurant_agent_runtime/services/service_hours/schedule.py)
 - [Order webhook boundary](../../packages/restaurant-agent-runtime/src/restaurant_agent_runtime/watomation/routers/order_event_hooks.py)
 - [Rider webhook boundary](../../packages/restaurant-agent-runtime/src/restaurant_agent_runtime/watomation/routers/rider_event_hooks.py)
+- [Ordelo WhatsApp support flow](../ordelo_whatsapp_support.md)
 
 ## Platform Boundary
 
-The repository owns independently deployed Restaurant Applications and their
-shared runtime. It owns conversation orchestration and local persisted business
-records. Meta WhatsApp, Ordelo/rider/takeaway fulfilment, payment services, and
+The repository owns independently deployed Restaurant Applications, their
+shared runtime and the Ordelo WhatsApp Peer Application. It owns conversation
+orchestration and local persisted business records. Meta WhatsApp, Ordelo/rider/takeaway fulfilment, payment services, and
 maps/geocoding are external bounded contexts. PostgreSQL/Supabase, AWS Secrets
 Manager, and Fly are infrastructure providers rather than business contexts.
 
@@ -52,6 +53,7 @@ flowchart LR
 | Customer and Consent | CustomerMaster and per-Restaurant CustRestMap consent | Conversation checkpoints or order state |
 | Conversation Runtime | Thread lifecycle, AgentState, ContextSchema, graph checkpoints | Authoritative customer, order, payment, or fulfilment facts |
 | Agent Orchestration | Standard graph, Named Agents, tools, handoffs, prompts supplied by apps | External-system internals or app-owned incompatible graph behavior |
+| Ordelo WhatsApp Peer Application | Chat Thread and checkpoint, its own graph, support replies and sends | Authoritative order, payment and fulfilment facts, support cases or rider instruction revisions |
 | Ordering | FoodOrder and OrderItem consistency boundary | Payment transaction truth or dispatch truth |
 | Service Availability | Parsed WeeklySchedule, venue open/closed and new-order cutoff decisions | RestaurantMaster persistence |
 | Integration Boundary | Validated webhooks, callbacks, routes, projection updates, runtime isolation | Authority over external events |
@@ -88,6 +90,18 @@ image; it has no authority over `RestaurantMaster`, `OperationalLookupCache`,
 `CustomerMaster`, `CustRestMap`, or `Thread` identity, all of which remain
 scoped to the app's own invariant `rest_ref` regardless of which brand the
 customer chose.
+
+### Ordelo WhatsApp support authority
+
+OrdeloAgent supplies current payment, collection and delivery facts through
+`ordelo_wa_status` for linked orders. The peer uses them in preference to earlier
+chat text; the checkpoint does not establish business facts. The restaurant
+phone comes from unlocked details or the restaurant's public master-data field.
+
+OrdeloAgent owns the Support Case and delivery-instruction revision. Raising a
+case does not authorise a refund, cancellation or address change. Saving an
+instruction records the request; only a later rider acknowledgement event
+allows the peer to tell the customer it was seen.
 
 ## Core Records by Role
 
@@ -150,6 +164,8 @@ context. Events report something that has already happened.
 | Terminate stale Thread | Takeaway pickup time updated/order ready |
 | Request rider location (customer) | Rider location observed/reported |
 | Reset project operational caches (Overwatch) | Application cache reset requested |
+| Raise an Ordelo WhatsApp support case | Support case raised or reminded (RPC result, not proof of alert delivery) |
+| Save a linked delivery's instructions | Instruction revision saved (RPC result); rider acknowledgement arrives separately as `rider_instructions_acknowledged` |
 
 ## Invariants
 

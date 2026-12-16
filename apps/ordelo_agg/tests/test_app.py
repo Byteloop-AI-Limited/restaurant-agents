@@ -1,3 +1,10 @@
+"""App assembly fakes and route tests for the Ordelo WhatsApp peer.
+  Functions/Classes
+    . FakeConfigDb, FakeWa, build
+  Key Functions:
+    . FakeWa.send_location - records location pins as ordinary offline provider sends
+"""
+
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,8 +53,14 @@ class FakeConfigDb:
         if name == "ordelo_wa_profile_town":
             self.profile_reads = getattr(self, "profile_reads", []) + [args]
             return SimpleNamespace(execute=lambda: SimpleNamespace(data=getattr(self, "saved_town", None)))
-        assert name in ("ordelo_wa_stop", "ordelo_wa_dual_stop")
+        assert name in ("ordelo_wa_stop", "ordelo_wa_dual_stop", "ordelo_wa_marketing_withdraw")
         assert args == {"p_sender": PHONE}
+        if name == "ordelo_wa_marketing_withdraw":  # marketing-only; a test sets marketing_result (or an exception)
+            self.withdrawals = getattr(self, "withdrawals", []) + [name]
+            result = getattr(self, "marketing_result", {"result": "withdrawn", "already": False})
+            if isinstance(result, Exception):
+                raise result
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=result))
         self.stops = getattr(self, "stops", []) + [name]
         data = {"result": "stopped", "subscriptions": 0} if name == "ordelo_wa_dual_stop" else None
         return SimpleNamespace(execute=lambda: SimpleNamespace(data=data))
@@ -91,6 +104,10 @@ class FakeWa:
 
     async def send_image(self, **kwargs):
         self.sent.append({**_flatten({k: v for k, v in kwargs.items() if k != "caption"}), "text": kwargs["caption"]})
+
+    async def send_location(self, **kwargs):
+        self.sent.append(_flatten(kwargs))
+        return SimpleNamespace(id=f"wamid.sent{len(self.sent)}")
 
 
 def _flatten(kwargs):

@@ -11,7 +11,7 @@ Keys (lowercase, in the agent secret):
   llm_model, llm_openai_api_key
                     the same LLMSettings the restaurant apps build (config/bundle.py: LLMSettings(**env_values)),
                     used by the conversation graph (ADR-0029). If they cannot be read, customer turns fail as in SFCS
-                    (no fixed reply); STOP still gets its Yes/No card and order events still run.
+                    (no fixed reply); clear stop and no-more-offers requests are still handled without the model and order events still run.
 
 Shopping links and public discovery use the storefront base from ordelo_config.
 Process environment: ORDELO_WA_HOLD=on|off, read at startup and defaults to off.

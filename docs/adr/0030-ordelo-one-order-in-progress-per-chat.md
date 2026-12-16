@@ -1,6 +1,7 @@
 # ADR-0030: A shopping link cannot start an order while its chat has one in progress
 
 - Status: Accepted
+- Superseded in part by [ADR-0033](0033-ordelo-unpaid-checkouts-not-chat-orders.md) (unpaid checkouts are not in-progress chat orders)
 - Date: 2026-12-08
 - Decision owners: Restaurant platform owner and maintainers
 
