@@ -86,6 +86,129 @@ def receipts(wa):
     return [sent for sent in wa.sent if "Payment received (hold placed)" in sent.get("text", "")]
 
 
+CONTACT = "For any further updates, please call Burger Nation on 01689 123456."
+READY = "Your order will be ready to collect at 14:26 UK time. " + CONTACT
+
+
+async def collection_fire(c, version=1, *, milestone=None, due=True, started=False, phone="01689 123456",
+                          name="Burger Nation", order=ORDER):
+    milestone = milestone or {"state": "preparing", "collection": True, "pickup": "14:26"}
+    ticket = event(c.db, c.thread, version, update_due=due, name=milestone["state"], started=started,
+                   order_number=order)
+    c.db.claims[ticket].update(milestone=milestone, restaurant_name=name)
+    if phone is not None:
+        c.db.claims[ticket]["restaurant_phone"] = phone
+    await c.graph.services.progress.order_event(ticket, c.graph)
+    return ticket
+
+
+@pytest.mark.parametrize("model_sends", [True, False])
+async def test_collection_ready_at_releases_after_model_or_fallback(model_sends):
+    c = await chat(call("update_customer", message=READY) if model_sends else AIMessage(content="No tool"))
+    ticket = await collection_fire(c)
+    snapshot = await state(c.app)
+    assert c.wa.sent[-1]["text"] == READY
+    assert READY in c.model.inputs[0][-1].content
+    assert snapshot["linked_orders"][ORDER]["flags"]["released"] is True
+    assert snapshot["retain_thread"] is False and finished(c, ticket) == [True]
+
+
+async def test_collection_send_failure_does_not_release():
+    c = await chat(call("update_customer", message=READY))
+    async def fail(**kwargs):
+        raise RuntimeError("ambiguous")
+    c.wa.send_message = fail
+    ticket = await collection_fire(c)
+    snapshot = await state(c.app)
+    assert not snapshot["linked_orders"][ORDER]["flags"]["released"]
+    assert snapshot["retain_thread"] and finished(c, ticket) == [False]
+
+
+async def test_collection_not_due_and_accepted_without_pickup_do_not_release():
+    c = await chat(AIMessage(content="No tool"))
+    await collection_fire(c, due=False)
+    assert (await state(c.app))["retain_thread"] is True
+    await collection_fire(c, 2, milestone={"state": "accepted", "collection": True})
+    assert c.wa.sent[-1]["text"] == UPDATE
+    assert not (await state(c.app))["linked_orders"][ORDER]["flags"]["released"]
+
+
+async def test_invalid_pickup_does_not_release():
+    c = await chat(AIMessage(content="No tool"))
+    await collection_fire(c, milestone={"state": "preparing", "collection": True, "pickup": "99:99"})
+    assert c.wa.sent[-1]["text"] == UPDATE
+    assert (await state(c.app))["retain_thread"]
+
+
+async def test_collection_ready_and_later_versions_preserve_release():
+    c = await chat(AIMessage(content="No tool"), AIMessage(content="No tool"))
+    await collection_fire(c)
+    await collection_fire(c, 2, due=False)
+    assert not (await state(c.app))["retain_thread"]
+    await collection_fire(c, 3, milestone={"state": "ready_for_collection", "collection": True})
+    assert c.wa.sent[-1]["text"] == "Your order is ready to collect. " + CONTACT
+    snapshot = await state(c.app)
+    assert snapshot["linked_orders"][ORDER]["flags"]["released"] and not snapshot["retain_thread"]
+
+
+async def test_collection_release_keeps_other_delivery_retained():
+    other = "BNAT-WXYZ-34"
+    c = await chat(AIMessage(content="No tool"), seed={"linked_orders": {
+        other: order_record(other, {"state": "preparing", "collection": False}, 1)}})
+    await collection_fire(c)
+    snapshot = await state(c.app)
+    assert snapshot["linked_orders"][ORDER]["flags"]["released"] and snapshot["retain_thread"]
+    await fire(c, 2, name="delivered", update_due=False, order_number=other)
+    assert not (await state(c.app))["retain_thread"]
+
+
+async def test_collection_release_survives_a_failed_model_run():
+    c = await chat(RuntimeError("model down"))
+    ticket = await collection_fire(c)
+    snapshot = await state(c.app)
+    assert c.wa.sent[-1]["text"] == READY
+    assert snapshot["linked_orders"][ORDER]["flags"]["released"] is True
+    assert snapshot["linked_orders"][ORDER]["version"] == 1
+    assert snapshot["retain_thread"] is False and finished(c, ticket) == [True]
+
+
+@pytest.mark.parametrize("phone,name,contact", [
+    (None, "Burger Nation", "please contact the restaurant."),
+    ("call us", "Burger Nation", "please contact the restaurant."),
+    ("01689 123456", None, "please call the restaurant on 01689 123456."),
+])
+async def test_collection_contact_fallbacks(phone, name, contact):
+    c = await chat(AIMessage(content="No tool"))
+    await collection_fire(c, phone=phone, name=name)
+    assert c.wa.sent[-1]["text"].endswith(contact)
+    assert not (await state(c.app))["retain_thread"]
+
+
+async def test_paid_start_requires_contact_verbatim_and_fallback_sends_it():
+    c = await chat(AIMessage(content="No tool"))
+    await collection_fire(c, started=True, milestone={"state": "ready_for_collection", "collection": True})
+    assert f'Include this sentence verbatim: "{CONTACT}"' in c.model.inputs[0][-1].content
+    assert c.wa.sent[-1]["text"].endswith("Your order is ready to collect. " + CONTACT)
+    assert not (await state(c.app))["retain_thread"]
+
+
+@pytest.mark.parametrize("name", ["rider_assigned", "on_its_way"])
+async def test_delivery_never_releases_or_adds_contact(name):
+    c = await chat(AIMessage(content="No tool"))
+    await collection_fire(c, milestone={"state": name, "collection": False, "pickup": "14:26"})
+    assert "For any further updates" not in c.wa.sent[-1]["text"]
+    snapshot = await state(c.app)
+    assert snapshot["retain_thread"] and not snapshot["linked_orders"][ORDER]["flags"]["released"]
+
+
+async def test_stale_turn_runs_after_collection_release():
+    c = await chat(AIMessage(content="No tool"), call("terminate_conversation"))
+    await collection_fire(c)
+    assert not (await state(c.app))["retain_thread"]
+    await c.graph.stale_turn(c.thread, PHONE, "The chat is stale.")
+    assert len(c.model.inputs) == 2
+
+
 async def test_payment_event_sends_the_receipt_once_then_a_threaded_update():
     c = await chat(call("update_customer", message="We're waiting for the restaurant to accept your order."),
                    call("update_customer", message=UPDATE), paid=True)

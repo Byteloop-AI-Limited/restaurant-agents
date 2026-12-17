@@ -17,6 +17,13 @@ MENU_RPCS = ("ordelo_wa_entry_create", "ordelo_wa_hint_create", "ordelo_wa_profi
 EVENT_UPDATE = "The restaurant is preparing your food."
 
 
+def test_released_order_is_not_in_progress_even_with_old_retention_flag():
+    from ordelo_wa_agent.graph import in_progress
+
+    order = order_record(ORDER, {"state": "preparing", "collection": True}, released=True)
+    assert not in_progress({"retain_thread": True, "linked_orders": {ORDER: order}})
+
+
 def test_refusal_reuses_the_sfcs_copy():
     from restaurant_agent_runtime.rest_agent.specialist_lifecycle import retained_completion_first_message
 

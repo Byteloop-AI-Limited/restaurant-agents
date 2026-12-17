@@ -15,6 +15,8 @@
       The event SystemMessage asks the model to send label() unchanged, so the wording table is what customers read.
       Track order appears only on the payment receipt (owner Q6); nothing sent carries a STOP instruction.
   Order event flow (Progress.order_event, plan agent-run-order-events.md P2):
+    . The claim may include restaurant_name and restaurant_phone for collection update contact wording.
+    . After a ready collection update returns, mark the linked order released and recompute retention.
     . A wake first waits EVENT_SETTLE (4 s): the claim snapshots the current milestone, so a burst of writes (accept,
       then its pickup time) sends one update and the later ticket claims as not due.
     . The app-wide _event_lock covers only the ticket claim, so no customer waits on another's model call.
@@ -79,6 +81,8 @@ _LABELS = {
 # RIDER_PICKUP, naming who collects from where (owner, 8 Dec 2026); accepted/looking_for_rider show no time.
 # Collection gets READY_AT instead.
 READY_AT = "Your order will be ready to collect at {time}."
+CALL_RESTAURANT = " For any further updates, please call {name} on {phone}."
+CONTACT_RESTAURANT = " For any further updates, please contact the restaurant."
 RIDER_PICKUP = " The rider will collect it from the restaurant at {time}."
 _RIDER_PICKUP_STATES = ("preparing", "rider_assigned")
 _KITCHEN_STATES = ("accepted", "preparing")
@@ -219,6 +223,24 @@ def restaurant_contact(details: Any, public_phone: Any = None) -> dict[str, str]
             if len(phone) <= 20 and re.fullmatch(r"\+?[\d ()-]+", phone) and sum(c.isdigit() for c in phone) >= 7:
                 return {"restaurant": str(name or "")[:60], "phone": phone}
     return None
+
+
+def collection_contact(claim: dict) -> str:
+    """Use the claim's validated public phone, or the generic contact sentence."""
+    contact = restaurant_contact(None, claim.get("restaurant_phone"))
+    if not contact:
+        return CONTACT_RESTAURANT
+    name = str(claim.get("restaurant_name") or "").strip()[:60] or "the restaurant"
+    return CALL_RESTAURANT.format(name=name, phone=contact["phone"])
+
+
+def releases_collection(milestone: dict, text: str) -> bool:
+    """Only the ready message or the actual rendered ready-at sentence releases."""
+    state = milestone.get("state")
+    return milestone.get("collection") is True and (
+        state == "ready_for_collection" or
+        (state in _KITCHEN_STATES and text == READY_AT.format(time=_wall(milestone)))
+    )
 
 
 AUTHORISED_AFTER_HANDOVER = ("The hold on your card covers this order and the final charge is being processed; "
@@ -404,9 +426,12 @@ class Progress:
                     await self._instructions_seen(runner, claim, state, sender, thread_id)
                     return False
                 incoming = claim["milestone"]
-                previous_milestone = orders.get(order_number, {}).get("milestone")
+                prior_record = orders.get(order_number, {})
+                previous_milestone = prior_record.get("milestone")
                 milestone = freeze_milestone(previous_milestone or {}, incoming)
-                orders[order_number] = order_record(order_number, milestone, version, claim["subscription_id"])
+                released = prior_record.get("flags", {}).get("released", False)
+                orders[order_number] = order_record(order_number, milestone, version, claim["subscription_id"],
+                                                    released=released)
                 updates = {"linked_orders": orders, "retain_thread": retain_orders(orders)}
                 # Persist before any receipt, handover claim or provider send, including ambiguous failures.
                 await runner.run(RunContext(sender, thread_id), persist_only=True, state_update_dict=updates)
@@ -462,6 +487,9 @@ class Progress:
                     updates = {}
                 open_count = sum(1 for order in orders.values() if order["flags"]["open"])
                 text = label(milestone, pickup=_wall(milestone), previous=previous_milestone)
+                release = releases_collection(milestone, text)
+                if release:
+                    text += collection_contact(claim)
                 if open_count > 1:
                     text = f"{order_number} · {text}"
                 code_claim = None
@@ -500,6 +528,8 @@ class Progress:
                                        if paid_start else " Call update_customer once with this wording unchanged.")
                         if code:
                             instruction += " The update must include the delivery code exactly."
+                        if paid_start and release:
+                            instruction += f' Include this sentence verbatim: "{collection_contact(claim).strip()}"'
                         await runner.run(context, message=SystemMessage(content=history + instruction),
                                          state_update_dict=updates)
                     except Exception as exc:
@@ -533,6 +563,15 @@ class Progress:
                     await runner.run(RunContext(sender, thread_id), persist_only=True,
                                      state_update_dict={"order_number": None, "reply_to_msg_id": None,
                                                         "retain_thread": retain_orders(orders)})
+                if release and claim["update_due"] and sender_adapter.returned:
+                    # Fresh snapshot, as the event run may have written state; fall back to this ticket's record
+                    # defensively so a missing entry cannot raise.
+                    record = orders[order_number]
+                    orders = dict((await runner.snapshot(thread_id)).get("linked_orders") or {})
+                    base = orders.get(order_number) or record
+                    orders[order_number] = {**base, "flags": {**base["flags"], "released": True}}
+                    await runner.run(RunContext(sender, thread_id), persist_only=True,
+                                     state_update_dict={"linked_orders": orders, "retain_thread": retain_orders(orders)})
                 # SQL binds an event-ticket late claim to that ticket's dispatch and its once-only marker;
                 # an already combined claim therefore cannot produce a second separate send.
                 handover = not claim["update_due"] and milestone.get("state") in HANDOVER_STATES

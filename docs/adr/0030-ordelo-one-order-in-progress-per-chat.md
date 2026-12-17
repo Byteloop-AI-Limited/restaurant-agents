@@ -44,6 +44,12 @@ could not answer about it.
    number) to someone who already holds the token, the same exposure as the
    link itself and as the unauthenticated `/web-chat`.
 
+## Amendment (owner, 16 December 2026)
+
+A collection order is released from retention after its ready-at or ready-to-collect update returns. The gate opens
+immediately when no other unreleased order retains the chat; the released order remains linked for status and later
+events cannot re-retain it.
+
 ## Consequences
 
 - Accepted risk: subscriptions expire 23 h 50 m after the *link* was created,
