@@ -180,13 +180,17 @@ async def test_details_wake_persists_to_resolved_chat_without_model(thread_start
     snapshot = await state(app)
     code = snapshot["private_details"][ORDER]["check_code"]
     assert code in wa.sent[0]["text"] and len(code) == 6
+    *seeds, note = snapshot["messages"]
+    # The send is recorded for the model without the check code.
+    assert isinstance(note, SystemMessage) and note.content.startswith("Already sent to the customer: a code for")
+    assert code not in note.content
     if thread_started:
-        seed, = snapshot["messages"]
+        seed, = seeds
         assert isinstance(seed, SystemMessage) and f"started from an update on order {ORDER}" in seed.content
         assert snapshot["welcomed"] is True and "wa_name" not in snapshot
         assert snapshot["retain_thread"] is (milestone == "preparing")
     else:
-        assert not snapshot.get("messages")
+        assert not seeds
     assert len(wa.sent) == 1
     assert hashlib.sha256(code.encode()).hexdigest() == db.requests[-1][1]["p_code_hash"]
 

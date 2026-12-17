@@ -64,6 +64,31 @@ the earlier peer paths can be removed rather than migrated.
 
 **Amendment (owner, 8 December 2026), decisions 5, 7 and 8 / D7, D8, D11:** supersedes the two retention amendments above and the "never by phone number" rule. (1) An order's updates, details, private order link and handover code go to the destination phone's *current* ORDELO_WA chat thread (the one active thread for that phone), started if none is open, resolved inside each claim under the allocator's per-phone lock. New subscriptions and ordering links record the destination without a thread ID. Legacy thread ID columns and RPC parameters remain pending cleanup. Another customer's order still cannot reach a thread, because the thread is always the order's own destination phone's. (2) Retention follows the SFCS checkpoint rule: the stale-thread job reads `retain_thread` for ORDELO_WA as for restaurants; the peer sets it while any linked order is not delivered, collected or cancelled, and STOP clears it. There is no ORDELO_WA-specific retention SQL. (3) A 24-hour idle cap closes an ORDELO_WA thread whatever `retain_thread` says, silently (no model run, no notice, no marketing question). (4) A thread started by an order update begins with the order (`welcomed` set, one SystemMessage), with no greeting. (5) The inactivity notice is sent only when the thread holds a customer message (`HumanMessage`); order-only threads close silently. Why: a customer who paid after their chat had idled out got no updates at all, and holding chats open for links kept every chat open for hours. A new thread carries the order context. The earlier chat history stays in its original thread. Plan: OrdeloAgent `plans/ordelo-wa-conversation/thread-resolution-and-retention.md`.
 
+## Handover amendment (17 December 2026)
+
+For chat-originated orders the buyer must explicitly opt in for that order;
+invitation-linked orders keep the live order-page proof rule (ADR-0027).
+The assignment or first visible pickup update claims against its expected
+current dispatch and sends the code and progress together without the model.
+Neither the code nor its hash enters the checkpoint or conversation history;
+the history records only a fixed secret-free acknowledgement. A late proof
+release remains a separate private checkpoint send under decision 6. Pending
+assignment updates take priority over late releases, and ambiguous sends are
+unconfirmed and never retried. New assignments can receive the code again.
+
+**Amendment (owner, 17 December 2026, later the same day): the agent sees the delivery code.** Supersedes the
+"without the model" and "neither the code nor its hash enters the checkpoint" sentences above, for the customer's
+delivery (handover) code only. Every code-bearing update is an agent event run like any other order event: the event
+SystemMessage carries the fixed wording with the code and a fact line (`progress.DELIVERY_CODE_FACT`), only
+`update_customer` is bound, the `ThreadedSender` appends the code line if the model's text lacks the code, and the
+fixed wording is sent and recorded when no send was attempted. This applies to the combined assignment/pickup update
+and to the late proof release (`Progress._late_code`), which no longer goes through `private_details`. The code
+therefore persists in the conversation history and is sent to the model provider, and the prompt lets the agent repeat
+that order's code when the customer asks. Why: the customer must be able to ask "what's my code?" later and the agent
+must know what it already sent; all customer updates go through the agent. The check code, order details and private
+link remain fixed sends from the `send_private_details` node, now recorded in history without their values. The
+dispatch-scoped claim, the opt-in and proof gates, and the rider agent's never-reveal rule are unchanged.
+
 ## Conversation accuracy amendment (8 December 2026)
 
 A customer turn uses one aware UTC instant for timing, with London display. Scoped `ordelo_wa_status` reads supply current order facts and optional timestamps. The peer distinguishes restaurant pickup, collection and delivery arrival. **Check status** on a new order card selects that order after revalidation. Old cards can ask which linked order the customer means. The read projection stays out of the order-event milestone.

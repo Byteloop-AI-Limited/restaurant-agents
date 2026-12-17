@@ -3,6 +3,9 @@
       (imported as is: ADR 0029 amendment), and the peer's progress, messages, consent, menu and timing modules.
     . Customer turns: START routes by RunContext to redeem (token turn, ends the turn), callback,
       validate_menu/send_menu, send_private_details or the model; the model binds only the customer tools.
+    . send_private_details sends a fixed private detail and records a note without its value (PRIVATE_NOTES). The
+      delivery code is never a private detail: it reaches the model in an order-event run (progress.py), so the agent
+      can repeat it when asked (owner, 17 Dec 2026).
     . A paid invitation's redeem sends the payment receipt as a Track order card when the receipt carries the
       checkout town (Progress.order_page_url), else as a Find order card.
     . Order-event turns (context.event, P2): START -> model, which binds only update_customer, forces one call and
@@ -75,6 +78,18 @@ NO_RESPONSE = "/DoNotRespond"
 MODEL_TIMEOUT = 20  # seconds; bounds every model call, so the order-event fallback (Q1) fires promptly
 WELCOME_SEED = "ordelo-welcome-seed"
 TERMINAL = {"delivered", "collected", "cancelled"}
+
+
+def freeze_milestone(previous: dict, incoming: dict) -> dict:
+    """Keep final progress and permit only forward cancellation payment outcomes."""
+    if previous.get("state") not in TERMINAL:
+        return dict(incoming)
+    result = dict(previous)
+    forward = {"release_pending": {"released"}, "refund_pending": {"refunded"}, "released": {"refunded"}}
+    if (previous.get("state") == "cancelled"
+            and incoming.get("payment") in forward.get(previous.get("payment"), set())):
+        result["payment"] = incoming["payment"]
+    return result
 # Deterministic opt-out classification (works during a model outage). "stop_scope" on RunContext carries the intent:
 # marketing -> ordelo_wa_marketing_withdraw, order -> ordelo_wa_stop, all -> ordelo_wa_dual_stop, clarify -> no write.
 STOP_NEGATED = re.compile(
@@ -134,6 +149,12 @@ GREETING_ONLY = re.compile(r"^(?:(?:hi+|hey+|hello|hiya|good (?:morning|afternoo
                            r"(?:[ ,]+ordelo)?[.!? ]*|👋)$", re.I)
 POSTCODE_IN_TEXT = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b", re.I)
 
+PRIVATE_NOTES = {
+    "check_code": "a code for {order} to type on the order page for the private order link (the code is not recorded).",
+    "summary": "the order details for {order} (not recorded here).",
+    "order_page": "the private order page link for {order} (the link is not recorded).",
+}
+
 PROMPT = """You are the Ordelo WhatsApp assistant. Help customers browse local restaurants and get order updates.
 Rule one: while the customer has an open order, it cannot be changed, switched or transferred here, and another order
 cannot be placed until it is completed or cancelled. Never suggest ordering separately, starting a new order or
@@ -164,7 +185,7 @@ without checking restaurants_in_town. Mention whether the customer has an open o
 If order_status returns several authorized orders, ask which order using the returned references and available dates
 or modes. A correction such as "the collection" should reselect from the currently authorized orders. Use
 all_orders=true to reconsider a previous selection. If access is unavailable, say so briefly with send_options; the
-app attaches the order finder. Never infer access or reveal a code, address or private link. Do not offer to reorder or copy a basket.
+app attaches the order finder. Never infer access or reveal an address, a private link or any code except the delivery code below. Do not offer to reorder or copy a basket.
 Never send or mention a payment link.
 For a Check status selection call order_status (all_orders=true unless a specific order number was selected).
 If no chat orders are returned, call send_menu_link without mentioning unpaid or unfinished checkouts. If one is
@@ -177,7 +198,11 @@ or chooses a shopping location. A question about a branch, town, or old order by
 Named restaurants can be discussed using verified facts. All shopping buttons open the relevant town or picker;
 never ask the customer to pick a restaurant in chat or claim that a menu button opens a particular branch.
 Never put URLs, credentials, or verification codes into conversational answers.
-The only exception is the public policy links listed under Privacy.
+The only exceptions are the public policy links listed under Privacy and the delivery code.
+Delivery code: when a system message in this chat gave the delivery code for an order, repeat that exact code when
+the customer asks for it (with the order reference if several orders are open) and remind them to give it to the
+rider when the order arrives. Copy it exactly; never guess, change or invent a code, and never give another order's
+code. If no system message in this chat gave it, say it is shown on the order page once a rider is assigned.
 Privacy: Ordelo uses cookies and similar storage for basket, checkout and secure order status. A customer can choose
 at an eligible checkout to remember, replace or forget a saved delivery address; forgetting it does not erase past
 order records. Public offers are separate from the WhatsApp marketing choice. You are an AI assistant using a large
@@ -334,6 +359,7 @@ class AgentState(TypedDict, total=False):
     reply_to_msg_id: str | None
     instruction_acks: list[str]
     rider_pins: dict[str, str]
+    last_update_text: dict[str, str]
 
 
 @dataclass
@@ -396,8 +422,47 @@ def retain_orders(orders: dict[str, LinkedOrder]) -> bool:
                for order in orders.values())
 
 
+def reconcile_status(state: AgentState, scope: str | None, result: dict) -> AgentState:
+    """Release linked orders that a successful sender-scoped status read no longer admits or says are final."""
+    linked = dict(state.get("linked_orders") or {})
+    rows = {row["order_number"]: row for row in result.get("orders") or []}
+    targets = [scope] if scope else list(linked)
+    changed = False
+    for number in targets:
+        if number not in linked:
+            continue
+        row = rows.get(number)
+        if row is None:
+            # Status excludes unpaid orders: a missing/unpaid milestone cannot prove the binding stopped.
+            milestone = linked[number].get("milestone") or {}
+            paid_seen = milestone.get("state") not in (None, "", "awaiting_payment", "pending", "not_completed")
+            if paid_seen and (scope or not rows):  # unscoped status is capped at five
+                del linked[number]
+                changed = True
+        elif row.get("state") in TERMINAL:
+            old = linked[number]
+            milestone = getattr(result, "milestones", {}).get(number)
+            if milestone is None:
+                milestone = {**old.get("milestone", {}), "state": row["state"]}
+            else:
+                milestone = dict(milestone)
+            payment = (row.get("payment") or {}).get("state")
+            if payment:
+                milestone["payment"] = payment
+            linked[number] = order_record(number, milestone, old.get("version", 0), old.get("subscription_id"))
+            changed = True
+    if not changed:
+        return {}
+    updates = {"linked_orders": linked, "retain_thread": retain_orders(linked)}
+    if state.get("order_number") and state["order_number"] not in linked:
+        updates.update(order_number=None, reply_to_msg_id=None)
+    elif state.get("order_number") in linked and not linked[state["order_number"]]["flags"]["open"]:
+        updates.update(order_number=None, reply_to_msg_id=None)
+    return updates
+
+
 def in_progress(state: AgentState) -> bool:
-    """Owner decision: an order is in progress while the checkpoint retains the thread (no extra DB read)."""
+    """Use checkpoint retention; the entry gate rechecks one blocking order against sender-scoped status."""
     orders = state.get("linked_orders") or {}
     return state.get("retain_thread") is True and (not orders or retain_orders(orders))
 
@@ -602,9 +667,9 @@ class ConversationActions:
         result = await self.progress.status(context.sender, scope, now=context.now)
         orders = result.get("orders") or []
         if scope and (len(orders) != 1 or orders[0]["order_number"] != scope):
-            return {"message": progress.NO_ACCESS}, {"selected_order": None}
+            return {"message": progress.NO_ACCESS}, {"selected_order": None, **reconcile_status(state, scope, {"orders": []})}
         authorized = orders[0]["order_number"] if len(orders) == 1 else None
-        return result, {"selected_order": authorized}
+        return result, {"selected_order": authorized, **reconcile_status(state, scope, result)}
 
     async def withdraw_marketing(self, context: RunContext) -> bool:
         """Withdraw Ordelo marketing (order subscriptions untouched) and acknowledge only after the write succeeded;
@@ -1219,8 +1284,14 @@ def build_graph(actions: ConversationActions):
         return await actions.menu(context, state, picker=context.menu_intent == "browse_towns")
 
     async def release(state: AgentState, runtime: Runtime[RunContext]) -> dict:
-        await actions.private_send(runtime.context, state)
-        return {}
+        """A private detail (check code, order details, private page link): a fixed send, recorded for the model
+        without the code, details or link. The delivery code is an agent event run instead (progress._late_code)."""
+        context = runtime.context
+        await actions.private_send(context, state)
+        note = PRIVATE_NOTES.get(context.private_kind)
+        if not note:
+            return {}
+        return {"messages": [SystemMessage(content=f"Already sent to the customer: {note.format(order=context.private_order)}")]}
 
     def start(_state: AgentState, runtime: Runtime[RunContext]) -> str:
         context = runtime.context

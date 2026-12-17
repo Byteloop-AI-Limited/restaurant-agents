@@ -68,6 +68,21 @@ When a linked web order is paid, the chat receives a payment receipt without the
 
 The receipt lists the items with modifiers, the fees and the total. Invitations made from a status-only grant get a summary receipt: order number, restaurant, mode, status and Track order. The receipt never carries the address, notes, the handover code or the `/o/` link. Those remain proof-gated releases under decision 3.
 
+## Amendment (17 December 2026): per-order code sharing
+
+For a chat-originated checkout, release the delivery handover code only when
+that order's buyer explicitly opted to share it with the originating chat.
+Invitation-linked chats retain the live full-page-proof requirement. OrdeloAgent
+checks the active binding and current dispatch at claim; a pending assignment
+update takes priority over a late proof claim. A code is claimed at most once
+per dispatch. Provider failures are unconfirmed and are not replayed.
+
+How the peer sends the code was changed later the same day: both the assignment
+update and a late proof release are agent event runs that put the code in the
+model's history, so the agent can repeat it when asked (ADR-0029 amendment
+"the agent sees the delivery code"). The code is no longer kept as a private
+detail.
+
 ## Consequences
 
 - Checkout entry and invitation redemption keep their separate

@@ -295,8 +295,7 @@ async def test_bound_status_button_and_followup_use_fresh_authorized_order(peer)
     assert (await state(p.app))["selected_order"] is None
     p.db.status.pop(0)
     await post(p, "bound-expired", "interactive", body=bound, ref=card.id)
-    assert (await state(p.app))["retain_thread"]
-    assert not hasattr(p.db, "profile_reads")
+    assert not (await state(p.app))["retain_thread"]  # the scoped binding has expired
 
 
 @pytest.mark.parametrize("hour", [0, 1])

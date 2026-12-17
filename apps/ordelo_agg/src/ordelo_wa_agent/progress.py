@@ -23,7 +23,13 @@
       ThreadedSender with Track order, reply_to_msg_id/order_number stored, receipt SystemMessage).
       A receipt claim RPC error skips the receipt; a receipt send that raises ends the ticket unconfirmed.
     . update_due: an agent run with only update_customer bound (graph.py). No send attempted -> one fallback label()
-      send, recorded. An attempted send that raised -> no fallback, ticket unconfirmed (ADR 0006, owner Q1).
+      send, recorded. A rider_assigned / on_its_way update whose dispatch-scoped ordelo_wa_handover_claim returns this
+      chat's code is the same agent run: the wording carries the code (HANDOVER_INLINE / HANDOVER_NEW_RIDER), the
+      event SystemMessage adds DELIVERY_CODE_FACT, and the ThreadedSender appends the code line if the model drops it.
+      The agent sees the delivery code and may repeat it later (owner, 17 Dec 2026).
+    . Late handover (_handover -> _release, kind handover_code): also an agent event run with the HANDOVER wording
+      and DELIVERY_CODE_FACT; fixed fallback when no send was attempted. The code is not kept in private_details.
+    . An attempted send that raised -> no fallback, ticket unconfirmed (ADR 0006, owner Q1).
     . Not due: persist_only record, the model does not run (Q7).
     . Phase 4: a claim whose events include rider_instructions_acknowledged sends one fixed line quoting that order's
       receipt (once per event_key, state.instruction_acks, even when the version guard then ends the ticket).
@@ -101,6 +107,7 @@ _PAYMENT = {
 }
 
 EVENT_SETTLE = 4  # seconds a wake waits before claiming, so one accept sends one update (owner, 8 Dec 2026)
+HANDOVER_RETRY_DELAYS = (0.5, 1, 2, 4, 8, 16, 32)  # bounded while an assignment ticket finishes
 UPDATED = "Your order has an update. Check your order page for details."
 TRACK_BUTTON = "Track order"
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
@@ -121,15 +128,25 @@ PRIVATE_LINK = ("Your private order page for {order}.\n"
 PRIVATE_LINK_BUTTON = "Open order page"
 HANDOVER = ("Your delivery code for {order} is {code}. Give it to the rider when your order arrives. "
             "Ordelo will never ask you for it.")
+HANDOVER_INLINE = " Your delivery code is {code}: give it to the rider when your order arrives. Ordelo will never ask you for it."
+HANDOVER_NEW_RIDER = "A new rider has been assigned. Your delivery code is still {code}: give it to the rider when your order arrives."
 HANDOVER_STATES = ("rider_assigned", "on_its_way")
+# The event SystemMessage fact that lets the agent answer "what's my code?" later from its own history.
+DELIVERY_CODE_FACT = ("Delivery code for {order}: {code}. The customer gives it to the rider when the order arrives;"
+                      " if they ask for it later, repeat it exactly.")
 
 
 INSTRUCTIONS_ACKNOWLEDGED = "rider_instructions_acknowledged"
 INSTRUCTIONS_SEEN = "Your rider has seen your updated delivery instructions."
 
 
-def label(state: dict[str, Any], *, pickup: str | None = None) -> str:
+def label(state: dict[str, Any], *, pickup: str | None = None, previous: dict | None = None) -> str:
     """The customer sentence for one milestone. pickup is an already formatted time ("18:40 UK time")."""
+    if (previous and state.get("state") == previous.get("state") == "cancelled"
+            and state.get("payment") != previous.get("payment") and state.get("payment") in _PAYMENT
+            and {k: v for k, v in state.items() if k != "payment"}
+            == {k: v for k, v in previous.items() if k != "payment"}):
+        return _PAYMENT[state["payment"]]
     name = state.get("state")
     text = _LABELS.get(name, UPDATED)
     if name == "accepted" and state.get("collection") is True:
@@ -219,6 +236,18 @@ def mode_is_delivery(collection: Any) -> bool:
     return collection is False
 
 
+def _claimed_code(claim: Any, sender: str, order_number: str, thread_id: str) -> str:
+    """The delivery code from an ordelo_wa_handover_claim result, or "" unless it is a handover for this exact
+    destination, order and chat thread."""
+    if not isinstance(claim, dict) or claim.get("kind") != "handover":
+        return ""
+    code = str(claim.get("code") or "")
+    if (re.fullmatch(r"[0-9]{1,8}", code) and claim.get("destination") == sender
+            and claim.get("order_number") == order_number and claim.get("chat_thread_id") == thread_id):
+        return code
+    return ""
+
+
 def _wall(state: dict[str, Any]) -> str | None:
     pickup = state.get("pickup")
     return f"{pickup} UK time" if isinstance(pickup, str) and WALL_TIME.fullmatch(pickup) else None
@@ -237,6 +266,15 @@ def _order_start(claim: dict, receipt_text: str | None = None, page: str | None 
         f"This conversation started from an update on order {claim['order_number']}; "
         "the customer's earlier chat is in a closed thread"
     )
+
+
+class _StatusResult(dict):
+    """Public status payload with internal effective milestones for checkpoint reconciliation."""
+
+    def __init__(self, payload, rows):
+        super().__init__(payload)
+        keys = ("state", "reason", "payment", "collection", "pickup", "rider", "rider_changed")
+        self.milestones = {row["order_number"]: {key: row[key] for key in keys if key in row} for row in rows}
 
 
 class Progress:
@@ -289,7 +327,7 @@ class Progress:
                        else {}),
                     **({"restaurant_contact": contact} if contact else {}),
                 })
-            return {"orders": orders}
+            return _StatusResult({"orders": orders}, rows)
         return {"orders": [
             {"order_number": row["order_number"], "progress": render(row),
              "details": render_details(row.get("details"))}
@@ -346,7 +384,7 @@ class Progress:
 
     async def _order_event(self, ticket: str, runner: Any, claim: dict) -> bool:
         from langchain_core.messages import SystemMessage
-        from ordelo_wa_agent.graph import RunContext, order_record, retain_orders
+        from ordelo_wa_agent.graph import TERMINAL, RunContext, freeze_milestone, order_record, retain_orders
         from ordelo_wa_agent.messages import display_name
         from ordelo_wa_agent.runner import THREAD_ID
         from ordelo_wa_agent.send import ThreadedSender
@@ -362,14 +400,23 @@ class Progress:
                 order_number = claim["order_number"]
                 orders = dict(state.get("linked_orders") or {})
                 version = claim["version"]
-                if await self._instructions_seen(runner, claim, state, sender, thread_id):
-                    accepted = True
-                    state = await runner.snapshot(thread_id)
                 if version <= orders.get(order_number, {}).get("version", 0):
+                    await self._instructions_seen(runner, claim, state, sender, thread_id)
                     return False
-                milestone = claim["milestone"]
+                incoming = claim["milestone"]
+                previous_milestone = orders.get(order_number, {}).get("milestone")
+                milestone = freeze_milestone(previous_milestone or {}, incoming)
                 orders[order_number] = order_record(order_number, milestone, version, claim["subscription_id"])
                 updates = {"linked_orders": orders, "retain_thread": retain_orders(orders)}
+                # Persist before any receipt, handover claim or provider send, including ambiguous failures.
+                await runner.run(RunContext(sender, thread_id), persist_only=True, state_update_dict=updates)
+                if await self._instructions_seen(runner, claim, state, sender, thread_id):
+                    state = await runner.snapshot(thread_id)
+                if (previous_milestone and previous_milestone.get("state") in TERMINAL
+                        and (incoming.get("state") not in TERMINAL
+                             or (milestone == previous_milestone and incoming != milestone))):
+                    accepted = True
+                    return False  # frozen progress must never reopen the chat or send a regression
                 pages = dict(state.get("order_pages") or {})
                 if order_number not in pages and (url := await self.order_page_url(claim)):
                     pages[order_number] = url
@@ -398,7 +445,7 @@ class Progress:
                     receipt_text = render_receipt(receipt)
                     receipt_sender = ThreadedSender(self.wa, state)
                     try:
-                        if pages.get(order_number):
+                        if pages.get(order_number) and orders[order_number]["flags"]["open"]:
                             sent = await send_url_card(receipt_sender, to=sender, url=pages[order_number],
                                                        body=receipt_text, title=TRACK_BUTTON)
                         else:
@@ -414,16 +461,35 @@ class Progress:
                     state = {**state, **updates}
                     updates = {}
                 open_count = sum(1 for order in orders.values() if order["flags"]["open"])
-                text = label(milestone, pickup=_wall(milestone))
+                text = label(milestone, pickup=_wall(milestone), previous=previous_milestone)
                 if open_count > 1:
                     text = f"{order_number} · {text}"
+                code_claim = None
+                if claim["update_due"] and milestone.get("state") in HANDOVER_STATES:
+                    dispatch = (milestone.get("rider") if milestone.get("state") == "rider_assigned"
+                                else claim.get("dispatch_id"))
+                    if dispatch is not None:
+                        code_claim = await self.rpc("ordelo_wa_handover_claim", p_ticket=ticket,
+                                                    p_dispatch_id=str(dispatch))
+                code = _claimed_code(code_claim, sender, order_number, thread_id)
+                if code:
+                    # Owner, 17 Dec 2026: the agent sees the customer's delivery code, writes this update with it and
+                    # can repeat it when asked later (supersedes ADR 0029 decision 6 for the delivery code only).
+                    text = (HANDOVER_NEW_RIDER.format(code=code) if milestone.get("rider_changed")
+                            else text + HANDOVER_INLINE.format(code=code))
+                    if milestone.get("rider_changed") and open_count > 1:
+                        text = f"{order_number} · {text}"
                 event_keys = ", ".join(item["event_key"] for item in claim["events"])
                 history = f"Order event ({'collection' if milestone.get('collection') else 'delivery'}): {text}"
                 if event_keys:
                     history += f" Recorded events: {event_keys}."
+                if code:
+                    history += f" {DELIVERY_CODE_FACT.format(order=order_number, code=code)}"
                 if claim.get("thread_started"):
                     history = f"{_order_start(claim, receipt_text, pages.get(order_number), paid=paid_start)}. {history}"
-                sender_adapter = ThreadedSender(self.wa, state, event=True, quote=quote_for(state, order_number))
+                sender_adapter = ThreadedSender(self.wa, state, event=True, quote=quote_for(state, order_number),
+                                                order_number=order_number, code_message=bool(code),
+                                                required=(code, HANDOVER_INLINE.format(code=code).strip()) if code else None)
                 context = RunContext(sender, thread_id, wa_client=sender_adapter,
                                      event={"order_number": order_number, "version": version,
                                             "milestone": milestone, "order_started": paid_start} if claim["update_due"] else None)
@@ -432,6 +498,8 @@ class Progress:
                         instruction = ((" Greet once by name if known, acknowledge the payment and state the current status (not confirmed or"
                                         " accepted before the restaurant accepts); call update_customer once.")
                                        if paid_start else " Call update_customer once with this wording unchanged.")
+                        if code:
+                            instruction += " The update must include the delivery code exactly."
                         await runner.run(context, message=SystemMessage(content=history + instruction),
                                          state_update_dict=updates)
                     except Exception as exc:
@@ -450,6 +518,9 @@ class Progress:
                         await runner.run(RunContext(sender, thread_id), persist_only=True,
                                          message=SystemMessage(content=f"Already sent to the customer: {fallback}"))
                     accepted = sender_adapter.returned
+                    if sender_adapter.update_changed:
+                        await runner.run(RunContext(sender, thread_id), persist_only=True,
+                                         state_update_dict={"last_update_text": sender_adapter.last_update_text})
                     if sender_adapter.attempted and not accepted:
                         logger.warning("ordelo_wa: event send refused or failed order={}", order_number)
                 else:
@@ -462,7 +533,9 @@ class Progress:
                     await runner.run(RunContext(sender, thread_id), persist_only=True,
                                      state_update_dict={"order_number": None, "reply_to_msg_id": None,
                                                         "retain_thread": retain_orders(orders)})
-                handover = milestone.get("state") in HANDOVER_STATES
+                # SQL binds an event-ticket late claim to that ticket's dispatch and its once-only marker;
+                # an already combined claim therefore cannot produce a second separate send.
+                handover = not claim["update_due"] and milestone.get("state") in HANDOVER_STATES
         finally:
             await self.rpc("ordelo_wa_order_event_finish", p_ticket=ticket, p_accepted=accepted)
         return handover
@@ -532,8 +605,15 @@ class Progress:
         await self._handover(ticket, runner)
 
     async def _handover(self, ticket: str, runner: Any) -> None:
-        claim = await self.rpc("ordelo_wa_handover_claim", p_ticket=ticket)
-        if (claim and re.fullmatch(r"[0-9]{1,8}", str(claim.get("code") or ""))):
+        claim = await self.rpc("ordelo_wa_handover_claim", p_ticket=ticket, p_dispatch_id=None)
+        for delay in HANDOVER_RETRY_DELAYS:
+            if not isinstance(claim, dict) or claim.get("result") != "deferred":
+                break
+            await asyncio.sleep(delay)
+            claim = await self.rpc("ordelo_wa_handover_claim", p_ticket=ticket, p_dispatch_id=None)
+        if isinstance(claim, dict) and claim.get("result") == "deferred":
+            logger.warning("ordelo_wa: late handover deferred beyond retry window")
+        elif claim and re.fullmatch(r"[0-9]{1,8}", str(claim.get("code") or "")):
             await self._release(runner, claim, "handover_code", str(claim["code"]))
 
     async def _release(self, runner: Any, claim: dict, kind: str, value: str) -> None:
@@ -548,9 +628,7 @@ class Progress:
         order = claim["order_number"]
         async with runner.locked(sender):
             state = await runner.snapshot(thread_id)
-            details = dict(state.get("private_details") or {})
-            details[order] = {**details.get(order, {}), kind: value}
-            updates = {"private_details": details}
+            updates = {}
             message = None
             if claim.get("thread_started"):
                 updates["welcomed"] = True
@@ -559,7 +637,49 @@ class Progress:
                     orders[order] = order_record(order, claim["milestone"])
                     updates.update(linked_orders=orders, retain_thread=retain_orders(orders))
                 message = SystemMessage(content=_order_start(claim))
+            if kind == "handover_code":
+                await self._late_code(runner, sender, thread_id, order, value, message, updates)
+                return
+            details = dict(state.get("private_details") or {})
+            details[order] = {**details.get(order, {}), kind: value}
+            updates["private_details"] = details
             await runner.run(
                 RunContext(sender, thread_id, private_kind=kind, private_order=order), persist_only=True,
                 message=message, state_update_dict=updates,
             )
+
+    async def _late_code(self, runner: Any, sender: str, thread_id: str, order: str, code: str,
+                         start: Any, updates: dict) -> None:
+        """A delivery code released after the rider update (proof ticket): an agent event run, like an order event,
+        with the fixed HANDOVER wording and DELIVERY_CODE_FACT in its history, so the agent can repeat the code later.
+        No send attempted -> one fixed send, recorded. Runs under the caller's sender lock."""
+        from langchain_core.messages import SystemMessage
+
+        from ordelo_wa_agent.graph import RunContext
+        from ordelo_wa_agent.send import ThreadedSender
+
+        if start is not None or updates:
+            await runner.run(RunContext(sender, thread_id), persist_only=True, message=start,
+                             state_update_dict=updates)
+        state = await runner.snapshot(thread_id)
+        text = HANDOVER.format(order=order, code=code)
+        adapter = ThreadedSender(self.wa, state, event=True, quote=quote_for(state, order), order_number=order,
+                                 code_message=True, required=(code, text))
+        history = f"Order event (delivery): {text} {DELIVERY_CODE_FACT.format(order=order, code=code)}"
+        try:
+            await runner.run(RunContext(sender, thread_id, wa_client=adapter, event={"order_number": order}),
+                             message=SystemMessage(content=history + " Call update_customer once with this wording unchanged."))
+        except Exception as exc:
+            logger.warning("ordelo_wa: late code run failed error_type={}", type(exc).__name__)
+        if not adapter.attempted:
+            try:
+                await adapter.send_message(to=sender, text=text)
+            except Exception as exc:
+                logger.warning("ordelo_wa: late code send refused or failed order={} error_type={}",
+                               order, type(exc).__name__)
+                return
+            await runner.run(RunContext(sender, thread_id), persist_only=True,
+                             message=SystemMessage(content=f"Already sent to the customer: {text}"))
+        if adapter.update_changed:
+            await runner.run(RunContext(sender, thread_id), persist_only=True,
+                             state_update_dict={"last_update_text": adapter.last_update_text})

@@ -34,6 +34,26 @@ See [deployment prerequisites](../apps/ordelo_agg/DEPLOYMENT.md#whatsapp-support
 - Keep replies short and warm, using British English by default and following
   the customer's language choice. Keep references, amounts and times exact.
 
+## Progress and delivery code (17 December 2026)
+
+Final linked-order progress stays final; a cancelled order's payment outcome
+can still advance. The peer rechecks a blocking order at the shopping-link gate
+and releases stopped, expired or final bindings. Ordinary event updates are
+plain text; a payment receipt has Track order only while its order is open.
+Identical consecutive event texts for an order are suppressed after a successful
+provider send.
+
+For a chat-started order, delivery-code sharing requires that order's explicit
+buyer opt-in. Invitation-linked orders still require live page proof. The peer
+claims against the expected dispatch and sends eligible assignment or first
+pickup progress together with the code. Both that update and a late invitation
+release are agent event runs: the agent sees the code, sends it with
+`update_customer` (the code line is appended if its text drops the code; fixed
+wording if the model fails), keeps it in the chat history and can repeat it when
+the customer asks (owner, 17 Dec 2026, ADR-0029). A late release defers while an assignment ticket is pending and retries for about a minute
+(`HANDOVER_RETRY_DELAYS`) until that ticket finishes. Ambiguous
+provider sends are not retried. See ADR-0027 and ADR-0029.
+
 ## Support actions
 
 `escalate_to_overwatch` calls `ordelo_wa_support_raise`. An explicit order
