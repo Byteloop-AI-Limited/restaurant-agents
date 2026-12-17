@@ -10,7 +10,7 @@ import pytest
 from pywa_async.api import GraphAPIAsync
 
 from ordelo_wa_agent import messages
-from ordelo_wa_agent.discovery import CatalogueTown
+from ordelo_wa_agent.discovery import CatalogueTown, MenuTownResult
 from ordelo_wa_agent.graph import button_payload
 from ordelo_wa_agent.settings import HOLD_ENV
 
@@ -44,6 +44,10 @@ def peer(monkeypatch):
             clock_reads.append(instant[0])
             return instant[0]
 
+        if discovery is None:
+            discovery = SimpleNamespace(shopping_town=AsyncMock(return_value=None))
+        if not hasattr(discovery, "resolve_menu_town"):
+            discovery.resolve_menu_town = AsyncMock(return_value=MenuTownResult(status="matched", town=TOWN))
         model = FakeModel(*replies)
         app, wa = build(db=db, model=model, discovery=discovery, clock=clock,
                         wa_factory=lambda settings, app: settings.waba.create_async_client(server=app),
@@ -177,7 +181,7 @@ async def test_real_webhook_choices_and_native_location_correlation(peer, browse
         await post(p, "new-id-pin", "location", body=coords, ref=request.id)
         locate.assert_awaited_once_with(coords["latitude"], coords["longitude"])
         assert len(p.sends) == 4
-        assert card_url(p.sends[-1]).startswith(f"{BASE}/town?via=wa&hint=")
+        assert card_url(p.sends[-1]).startswith(f"{BASE}/town/orpington?via=wa&hint=")
         assert "BR6" not in str(p.sends[-1].body)
         assert p.db.hints[0]["p_postcode"] == "BR6 0AB"
         assert "51.3738463" not in str(await state(p.app)) + str(p.model.inputs)
@@ -212,7 +216,7 @@ async def test_location_fallback_and_expiry(peer, reply_kind):
     else:
         locate.assert_awaited_once()
         assert "&hint=" not in card_url(p.sends[-1])
-        assert p.sends[-1].body["body"]["text"].startswith(messages.LOCATION_UNKNOWN_CARD)
+        assert card_url(p.sends[-1]).startswith(f"{BASE}/town/orpington?via=wa")
 
 
 async def test_saved_location_only_on_menu_and_explicit_postcode_takes_precedence(peer):
@@ -326,3 +330,52 @@ async def test_check_status_gives_the_pickup_eta_without_arrival_add_ons(peer):
                body=button_payload("/OrdeloCheckStatus", order_number=ORDER))
     assert p.sends[-1].body["body"] == (
         f"{ORDER} · A rider has been assigned and the restaurant is preparing your food. The rider will collect it from the restaurant at 01:08 UK time.")
+
+
+@pytest.mark.parametrize("text", ["Post code is br66dn", "BR6 6DN", "My postcode: br66dn!", "Show menus near BR6 6DN"])
+async def test_location_answer_bypasses_model(peer, text):
+    discovery = SimpleNamespace()
+    p = peer(call("send_welcome_message"), discovery=discovery)
+    await post(p, "hello")
+    await tap(p, "open", p.sends[-1], "Open menu")
+    await post(p, "answer", body=text)
+    discovery.resolve_menu_town.assert_awaited_once_with(postcode="BR6 6DN", pin=None)
+    assert len(p.model.inputs) == 1
+    assert card_url(p.sends[-1]).startswith(f"{BASE}/town/orpington?via=wa&hint=")
+    assert "Orpington" in p.sends[-1].body["body"]["text"]
+
+
+@pytest.mark.parametrize("status", ["outside_coverage", "unknown_postcode", "unavailable"])
+async def test_failed_match_never_uses_old_town(peer, status):
+    discovery = SimpleNamespace(resolve_menu_town=AsyncMock(return_value=MenuTownResult(status=status)))
+    p = peer(call("send_welcome_message"), discovery=discovery)
+    await post(p, "hello")
+    await post(p, "answer", body="BR6 6DN")
+    assert card_url(p.sends[-1]).startswith(f"{BASE}/town?via=wa&entry=")
+    assert messages.MENU_FAILURES[status] in p.sends[-1].body["body"]["text"]
+    assert not hasattr(p.db, "hints")
+
+
+async def test_first_location_turn_does_not_ask_for_town(peer):
+    discovery = SimpleNamespace()
+    p = peer(call("send_options", text="Which town?"), discovery=discovery)
+    await post(p, "first", body="Post code is br66dn")
+    discovery.resolve_menu_town.assert_awaited_once_with(postcode="BR6 6DN", pin=None)
+    welcome, = p.sends
+    assert "Which town?" not in welcome.body["body"]["text"]
+    assert card_url(welcome).startswith(f"{BASE}/town/orpington?via=wa&hint=")
+
+
+async def test_postcode_replaces_pending_pin_and_expired_hint_keeps_town(peer):
+    discovery = SimpleNamespace(shopping_town=AsyncMock(return_value=TOWN))
+    p = peer(call("send_welcome_message"), discovery=discovery)
+    await post(p, "hello")
+    await tap(p, "open", p.sends[-1], "Open menu")
+    await tap(p, "share", p.sends[-1], "Share location")
+    request = p.sends[-1]
+    await post(p, "answer", body="Post code is br66dn")
+    await post(p, "late", "location", body={"latitude": 51.37, "longitude": 0.09}, ref=request.id)
+    discovery.resolve_menu_town.assert_awaited_once()
+    p.now[0] += timedelta(hours=2, minutes=1)
+    await post(p, "reopen", body="Open menu")
+    assert card_url(p.sends[-1]).startswith(f"{BASE}/town/orpington?via=wa&entry=")

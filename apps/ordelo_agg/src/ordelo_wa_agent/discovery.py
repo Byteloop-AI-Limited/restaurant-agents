@@ -30,6 +30,12 @@ class CatalogueTown(BaseModel):
     display_name: str = Field(min_length=1, max_length=80)
 
 
+class MenuTownResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["matched", "outside_coverage", "unknown_postcode", "unavailable"]
+    town: CatalogueTown | None = None
+
+
 class CatalogueBranch(BaseModel):
     menu_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
     rest_ref: str = Field(pattern=r"^[A-Z0-9]{4}$")
@@ -70,6 +76,23 @@ class DiscoveryClient:
             self._validate_origin(origin)
             async with httpx.AsyncClient(base_url=origin, follow_redirects=False) as client:
                 return await self._lookup(client, choice, postcode)
+
+    async def resolve_menu_town(self, *, postcode: str | None, pin: object | None) -> MenuTownResult:
+        """Only the storefront chooses the town. A pin takes precedence over a suggested postcode."""
+        body = ({"pin": {"lat": getattr(pin, "latitude", None), "lon": getattr(pin, "longitude", None)}}
+                if pin is not None else {"postcode": postcode})
+        try:
+            async with asyncio.timeout(6):
+                origin = (await self._storefront_base()).rstrip("/")
+                self._validate_origin(origin)
+                async with httpx.AsyncClient(base_url=origin, follow_redirects=False) as client:
+                    raw = await self._read(client, "POST", "/api/web/menu-town", json=body)
+                    result = MenuTownResult.model_validate(raw)
+                    if (result.status == "matched") == (result.town is not None):
+                        return result
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            pass
+        return MenuTownResult(status="unavailable")
 
     async def shopping_town(self, value: str) -> CatalogueTown | None:
         """Resolve a town and verify it has a storefront listing from the same catalogue."""

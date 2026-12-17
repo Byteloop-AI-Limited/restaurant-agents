@@ -140,3 +140,23 @@ def test_prompt_retries_unknown_restaurants_from_the_town_list_instead_of_asking
     assert "unknown_restaurant or ambiguous_restaurant, call restaurants_in_town" in text
     assert "Never say a restaurant isn't listed without checking restaurants_in_town" in text
     assert "open order only when they ask about orders" in text
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ({"status": "matched", "town": {"town_slug": "orpington", "display_name": "Orpington"}}, "matched"),
+    ({"status": "matched", "town": {"town_slug": "../outside", "display_name": "invalid"}}, "unavailable"),
+    ({"status": "matched"}, "unavailable"),
+    ({"status": "outside_coverage"}, "outside_coverage"),
+    ({"status": "unknown_postcode"}, "unknown_postcode"),
+])
+async def test_menu_town_contract(monkeypatch, reply, expected):
+    async def handle(request):
+        assert request.method == "POST" and request.url.path == "/api/web/menu-town"
+        assert not request.url.query
+        assert json.loads(request.content) == {"postcode": "BR6 6DN"}
+        return httpx.Response(200, json=reply)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(handle)))
+    discovery = DiscoveryClient(AsyncMock(return_value="https://store.example"))
+    assert (await discovery.resolve_menu_town(postcode="BR6 6DN", pin=None)).status == expected

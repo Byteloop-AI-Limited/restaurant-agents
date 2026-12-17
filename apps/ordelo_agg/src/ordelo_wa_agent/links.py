@@ -34,10 +34,10 @@ class OrderingLinks:
 
     async def build(self, sender: str, *, town: CatalogueTown | None = None,
                     hint: str | None = None, postcode_picker: bool = False) -> OrderingLink | None:
-        if hint:
-            destination = "hint"
-        elif town:
+        if town:
             destination = "town"
+        elif hint:
+            destination = "hint"
         else:
             destination = "postcode_picker" if postcode_picker else "picker"
         try:
