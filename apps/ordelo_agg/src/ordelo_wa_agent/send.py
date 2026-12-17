@@ -1,6 +1,6 @@
 """Per-turn WhatsApp sender that quotes order receipts and records provider attempts.
   Functions/Classes
-    . quote_for, ThreadedSender
+    . quote_for, ThreadedSender (required=(value, line): append line to a text send that lacks value)
   Key Functions:
     . ThreadedSender.send_location - sends a quoted WhatsApp location pin through the turn client
 """
@@ -45,8 +45,16 @@ class ThreadedSender:
     receipt id for whatever order it holds, so that sender is created with the quote for its own order (possibly
     None) and overrides the tool's value."""
 
-    def __init__(self, client, state, *, event=False, quote=_UNSET, default_quote=None):
+    def __init__(self, client, state, *, event=False, quote=_UNSET, default_quote=None,
+                 order_number=None, code_message=False, required=None):
         self.client = client
+        # (value, line): a text send that lacks value gets line appended, so a model-written delivery-code update
+        # always carries the code.
+        self.required = required
+        self.order_number = order_number
+        self.code_message = code_message
+        self.last_update_text = dict(state.get("last_update_text") or {})
+        self.update_changed = False
         self.fixed_quote = quote
         self.default_quote = default_quote
         self.pending_stop = (state.get("pending_stop") or {}).get("expires", 0) > time.time()
@@ -70,9 +78,23 @@ class ThreadedSender:
                 kwargs[key] = drop_stop_instructions(kwargs[key])
         if "text" in kwargs and not kwargs["text"] and method == "send_message":
             return None  # nothing but the retired instruction was left to send
+        if (self.required and method == "send_message" and isinstance(kwargs.get("text"), str)
+                and self.required[0] not in kwargs["text"]):
+            kwargs["text"] = f"{kwargs['text'].rstrip()}\n\n{self.required[1]}"
+        text = kwargs.get("text") if method == "send_message" else None
+        if (self.event and self.order_number and isinstance(text, str) and not self.code_message
+                and self.last_update_text.get(self.order_number) == text):
+            self.attempted = self.returned = True  # accepted without another provider call
+            return None
         self.attempted = True
         result = await getattr(self.client, method)(**kwargs)
         self.returned = True
+        if self.event and self.order_number and isinstance(text, str):
+            if self.code_message:
+                self.last_update_text.pop(self.order_number, None)
+            else:
+                self.last_update_text[self.order_number] = text
+            self.update_changed = True
         return result
 
     async def send_message(self, **kwargs):

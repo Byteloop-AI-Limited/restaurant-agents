@@ -33,6 +33,11 @@ def make(threads=None, number=CHAT_NUMBER, delay=0):
     threads = threads or EntryThreads()
     app, wa = build(threads=threads)
 
+    async def current_status(sender, order, *, now=None):
+        return {"orders": [{"order_number": order, "state": "preparing"}]}
+
+    runner(app).services.progress.status = current_status
+
     async def get_business_phone_number():
         await asyncio.sleep(delay)
         if number is None:

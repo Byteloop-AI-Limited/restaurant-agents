@@ -22,7 +22,8 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from restaurant_agent_runtime.rest_agent.agent_runner import _repair_malformed_tool_call_tail
 
 from ordelo_wa_agent.graph import (
-    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, in_progress, open_order, tracked_order,
+    WELCOME_SEED, AgentState, RunContext, build_graph, customer_input, in_progress, open_order, reconcile_status,
+    tracked_order,
 )
 from ordelo_wa_agent.menu_navigation import MENU_TITLES, MenuCallback
 from ordelo_wa_agent.messages import display_name
@@ -128,13 +129,25 @@ class GraphRunner:
         return (await graph.aget_state(config)).values
 
     async def in_progress_for(self, sender: str) -> tuple[bool, str | None]:
-        """(order in progress, its order number) for the sender's current chat; read-only, so no sender lock."""
-        thread_id = await self.threads.current(sender)
-        state = await self.snapshot(thread_id) if thread_id else None
-        if not state or not in_progress(state):
-            return False, None
-        order = open_order(state)
-        return True, order["order_number"] if order else None
+        """Recheck one blocking linked order under the chat lock, then preserve any other open orders."""
+        async with self.locked(sender):
+            thread_id = await self.threads.current(sender)
+            state = await self.snapshot(thread_id) if thread_id else None
+            if not state or not in_progress(state):
+                return False, None
+            order = open_order(state)
+            if not order:
+                return True, None  # legacy retained checkpoint without a linked order
+            number = order["order_number"]
+            result = await self.services.progress.status(sender, number, now=self.services.clock().astimezone(UTC))
+            updates = reconcile_status(state, number, result)
+            if updates:
+                await self.run(RunContext(sender, thread_id), persist_only=True, state_update_dict=updates)
+                state = {**state, **updates}
+            if not in_progress(state):
+                return False, None
+            order = open_order(state)
+            return True, order["order_number"] if order else None
 
     async def customer_turn(self, sender, message_id, wa_name, *, text="", pin=None,
                             callback=None, callback_context=None, menu_callback: MenuCallback | None = None,
@@ -256,6 +269,7 @@ class GraphRunner:
             # B5: ordinary replies quote only the receipt of the one order this chat is tracking.
             order = tracked_order(merged) if merged.get("linked_orders") else merged.get("order_number")
             context.wa_client = ThreadedSender(self.services.wa, merged, event=bool(context.event),
+                                               order_number=(context.event or {}).get("order_number"),
                                                default_quote=quote_for(merged, order))
         if wa_name is not None:
             updates["wa_name"] = wa_name
