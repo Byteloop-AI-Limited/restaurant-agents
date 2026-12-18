@@ -6,22 +6,16 @@ import unicodedata
 ENTRY_UNAVAILABLE = "We can't open the menu right now. Please try again later."
 GREETING_NAMED = "Hi, {name}!"
 GREETING = "Hi there!"
-WELCOME_INTRO = (
-    "I’m Ordelo’s AI assistant, and I’m here to help with your delivery or collection order. "
-    "Ask me what’s on the menu or which restaurants are open."
-)
-WELCOME_UPDATES = "I can keep you posted here on orders you start from my menu link."
+WELCOME_INTRO = "I’m Ordelo’s AI assistant."
+WELCOME_BROWSE = "Looking for food nearby? Type your postcode or tap Open Menu to browse by town."
+WELCOME_LOCATION = "Or tap Send location to share a pin."
 WELCOME_ACTIVE_ORDER = "You can ask me how your order is getting on."
-WELCOME_MENU = "Ready to have a look? Tap Open menu below."
 
 INACTIVITY_CLOSED = "We're ending this chat due to inactivity. Send us a message any time to start again."
 
 MENU = "Choose a town to browse local restaurants."
 MENU_TOWN = "Browse restaurants in {town}."
 MENU_HINT = "Check the suggested postcode to find restaurants near you."
-LOCATION_UNKNOWN_CARD = "Enter your postcode or choose a town to find restaurants near you."
-LOCATION_CHOICES = "What's your postcode? You can also share your location or browse towns."
-REQUEST_LOCATION = "Share a pin to find your nearest Ordelo town."
 MENU_FAILURES = {
     "outside_coverage": "We don’t have an Ordelo town within 10 miles of there. You can still browse all towns.",
     "unknown_postcode": "I couldn’t find that postcode. Try another postcode or browse towns.",

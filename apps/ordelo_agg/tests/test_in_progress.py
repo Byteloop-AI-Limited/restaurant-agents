@@ -7,6 +7,7 @@ import pytest
 
 from ordelo_wa_agent import messages
 from ordelo_wa_agent.graph import PROMPT, RunContext, order_record
+from ordelo_wa_agent.menu_navigation import MenuCallback, token_hash
 
 from test_app import BASE, PHONE, FakeModel, build, call, deliver, runner
 from test_conversation import ORDER, ClaimDb, event, state, wake
@@ -32,20 +33,13 @@ def test_refusal_reuses_the_sfcs_copy():
     assert DELIVERY_REFUSAL == retained_completion_first_message({"active_agent": "delivery_agent"})
 
 
-async def open_order(*replies, town=None, name="preparing", tap_open=True):
-    """A welcomed chat with an Open menu card (tapped into a location card by default), then an order in progress.
-    The due order event is an agent run (P2), so it consumes one model reply: an update_customer call."""
+async def open_order(*replies, town=None, name="preparing"):
+    """Welcome a chat, then link an order in progress through its event."""
     db = ClaimDb()
     model = FakeModel(call("send_welcome_message"), call("update_customer", message=EVENT_UPDATE), *replies)
     app, wa = build(db=db, model=model)
     await deliver(app, wa, "Hi")
-    welcome = wa.sent[-1]
     inbound = app.state.ordelo_wa_runtime.inbound
-    location_card = None
-    if tap_open:
-        await inbound.callback(wa, tap_update(welcome, "open", "Open menu"))
-        location_card = wa.sent[-1]
-        assert [button.title for button in location_card["buttons"]] == ["Share location", "Browse towns"]
     ticket = event(db, await runner(app).threads.current(PHONE), 1, update_due=True, name=name)
     if town:
         db.claims[ticket]["town"] = town
@@ -53,20 +47,29 @@ async def open_order(*replies, town=None, name="preparing", tap_open=True):
     assert (await state(app))["retain_thread"] is True
     before = len(wa.sent)
     db.requests.clear()
-    return SimpleNamespace(app=app, wa=wa, db=db, model=model, welcome=welcome, location_card=location_card,
-                           inbound=inbound, before=before)
+    return SimpleNamespace(app=app, wa=wa, db=db, model=model, inbound=inbound, before=before)
 
 
-def tap_update(card, mid, title):
-    button = next(button for button in card["buttons"] if button.title == title)
-    return SimpleNamespace(id=mid, from_user=SimpleNamespace(wa_id=PHONE), data=button.callback_data,
-                           reply_to_message=SimpleNamespace(message_id=card["_id"]))
+async def tap_legacy(o, action):
+    graph = runner(o.app)
+    thread = await graph.threads.current(PHONE)
+    callback = MenuCallback.issue(action)
+    key = "menu_open_card" if action == "open_menu" else "menu_location_card"
+    context = RunContext(PHONE, thread)
+    await graph.run(context, persist_only=True, state_update_dict={key: {
+        "context": "wamid.old", "expires": context.now.timestamp() + 60,
+        "tokens": {action: token_hash(callback.token).hex()},
+    }})
+    await o.inbound.callback(o.wa, SimpleNamespace(id="tap", from_user=SimpleNamespace(wa_id=PHONE),
+                             data=callback.model_dump_json(),
+                             reply_to_message=SimpleNamespace(message_id="wamid.old")))
 
 
 def assert_refused(o, refusal=DELIVERY_REFUSAL):
     sent = o.wa.sent[o.before:]
     assert [message["text"] for message in sent] == [refusal]
     assert not any(message.get("button") == "Open menu" for message in sent)
+    assert not any(message.get("location_request") for message in sent)
     assert [button.title for button in sent[0]["buttons"]] == ["Check status"]
     assert not [name for name, _ in o.db.requests if name in MENU_RPCS]
 
@@ -83,8 +86,6 @@ def record_message_ids(monkeypatch):
         return result
 
     monkeypatch.setattr(FakeWa, "send_message", send_message)
-    monkeypatch.setattr(FakeWa, "request_location",
-                        AsyncMock(side_effect=AssertionError("no location request while in progress")), raising=False)
 
 
 async def test_menu_tool_is_refused():
@@ -118,21 +119,10 @@ async def test_location_pin_is_refused_without_geocoding():
     locate.assert_not_awaited()
 
 
-async def test_open_menu_card_issued_before_the_order_is_refused():
-    o = await open_order(tap_open=False)
-    await o.inbound.callback(o.wa, tap_update(o.welcome, "open", "Open menu"))
-    assert_refused(o)
-
-
-async def test_old_location_card_browse_towns_is_refused():
-    o = await open_order()
-    await o.inbound.callback(o.wa, tap_update(o.location_card, "browse", "Browse towns"))
-    assert_refused(o)
-
-
-async def test_old_location_card_share_location_is_refused():
-    o = await open_order()
-    await o.inbound.callback(o.wa, tap_update(o.location_card, "share", "Share location"))
+@pytest.mark.parametrize("action", ["open_menu", "browse_towns", "share_location"])
+async def test_legacy_menu_actions_are_refused(action):
+    o = await open_order(call("send_menu_link", answer=DELIVERY_REFUSAL))
+    await tap_legacy(o, action)
     assert_refused(o)
 
 
@@ -147,10 +137,10 @@ async def test_welcome_with_open_menu_is_refused_for_a_collection_order():
                     state_update_dict={"retain_thread": True, "linked_orders": orders})
     await deliver(app, wa, "Show me the menu")
     sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya! I’m Ordelo’s AI assistant")
-    assert "You can ask me how your order is getting on." in sent["text"]
+    assert sent["text"].startswith("Hi Priya! I’m Ordelo’s AI assistant")
     assert "Tap Open menu" not in sent["text"]
     assert sent["text"].endswith(messages.ORDER_IN_PROGRESS.format(mode="collection"))
+    assert not sent.get("location_request")
     assert [button.title for button in sent["buttons"]] == ["Check status"]
     assert not [name for name, _ in db.requests if name in MENU_RPCS]
 
@@ -196,7 +186,7 @@ async def test_terminal_order_releases_the_guard():
     o = await open_order(call("send_menu_link"))
     wake(o.app, event(o.db, await runner(o.app).threads.current(PHONE), 2, name="delivered"))
     await deliver(o.app, o.wa, "Another order please", mid="w2")
-    assert [button.title for button in o.wa.sent[-1]["buttons"]] == ["Share location", "Browse towns"]
+    assert "/town?via=wa&browse=towns" in o.wa.sent[-1]["url"]
 
 
 def test_prompt_carries_the_style_and_in_progress_rules():
@@ -212,5 +202,5 @@ def test_customer_copy_never_mentions_stop():
 
     assert "STOP" not in progress.PRIVATE_LINK.format(order="ORD-1")
     assert "Anyone with this link" in progress.PRIVATE_LINK
-    assert "STOP" not in messages.WELCOME_UPDATES
+    assert "STOP" not in messages.WELCOME_LOCATION + messages.WELCOME_BROWSE
     assert not hasattr(messages, "UPDATES_NOTE") and not hasattr(progress, "STOP_LINE")

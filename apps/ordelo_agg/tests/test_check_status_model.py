@@ -24,7 +24,7 @@ async def test_no_active_thread_check_status_sends_menu_and_does_not_retain():
         wa, tap(button_payload("/OrdeloOption", label="Check status")))
     assert await runner(app).threads.current(PHONE)
     assert not (await state(app)).get("retain_thread")
-    assert [b.title for b in wa.sent[0]["buttons"]] == ["Share location", "Browse towns"]
+    assert "/town?via=wa&browse=towns" in wa.sent[0]["url"]
     assert len(model.inputs) == 2
     assert any(isinstance(m, HumanMessage) and m.content == "[Check status selected]" for m in model.inputs[0])
 
@@ -85,7 +85,7 @@ async def test_model_failure_new_thread_still_gets_menu():
         wa, tap(button_payload("/OrdeloOption", label="Check status")))
     assert len(wa.sent) == 1 and await runner(app).threads.current(PHONE)
     assert not (await state(app)).get("retain_thread")
-    assert [b.title for b in wa.sent[0]["buttons"]] == ["Share location", "Browse towns"]
+    assert "/town?via=wa&browse=towns" in wa.sent[0]["url"]
 
 
 async def test_unpaid_old_checkpoint_does_not_block_menu_or_select_open_order():
@@ -99,7 +99,7 @@ async def test_unpaid_old_checkpoint_does_not_block_menu_or_select_open_order():
     assert open_order(snapshot) is None
     await graph.run(RunContext(PHONE, thread), persist_only=True, state_update_dict=snapshot)
     await graph.customer_turn(PHONE, "msg", "Priya", text="Show the menu")
-    assert [b.title for b in wa.sent[0]["buttons"]] == ["Share location", "Browse towns"]
+    assert "/town?via=wa&browse=towns" in wa.sent[0]["url"]
 
 
 def test_prompt_payment_rule():

@@ -128,10 +128,10 @@ async def test_finder_flag_lasts_one_turn():
     await deliver(app, wa, "Where is my order?", mid="w2")
     await deliver(app, wa, "Do you cover Bromley?", mid="w3")
     assert wa.sent[-1]["text"] == "We cover Bromley."
-    assert [button.title for button in wa.sent[-1]["buttons"]] == ["Open menu"]
+    assert wa.sent[-1]["button"] == "Open menu"
 
 
-async def test_no_access_check_status_button_sends_menu_choices():
+async def test_no_access_check_status_button_opens_town_chooser():
     db, model = ClaimDb(), FakeModel(call("send_welcome_message"))
     app, wa = build(db=db, model=model)
     await deliver(app, wa, "Hi")
@@ -139,7 +139,7 @@ async def test_no_access_check_status_button_sends_menu_choices():
     update = SimpleNamespace(id="tap", from_user=SimpleNamespace(wa_id=PHONE, name="Priya"), data=data,
                              reply_to_message=SimpleNamespace(message_id="wamid.sent1"))
     await app.state.ordelo_wa_runtime.inbound.callback(wa, update)
-    assert [button.title for button in wa.sent[-1]["buttons"]] == ["Share location", "Browse towns"]
+    assert "/town?via=wa&browse=towns" in wa.sent[-1]["url"]
     assert len(model.inputs) == 2
 
 

@@ -109,6 +109,11 @@ class FakeWa:
         self.sent.append(_flatten(kwargs))
         return SimpleNamespace(id=f"wamid.sent{len(self.sent)}")
 
+    async def request_location(self, **kwargs):
+        result = await self.send_message(**kwargs)
+        self.sent[-1]["location_request"] = True
+        return result
+
 
 def _flatten(kwargs):
     """A menu card is recorded as {to, text: body, url, button}; a plain text message stays {to, text}."""

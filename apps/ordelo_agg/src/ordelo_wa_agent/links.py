@@ -16,14 +16,13 @@ from ordelo_wa_agent.location import POSTCODE, postcode_for
 @dataclass(frozen=True)
 class OrderingLink:
     url: str
-    destination: Literal["town", "picker", "hint", "postcode_picker"]
+    destination: Literal["town", "picker", "hint"]
     town: CatalogueTown | None = None
 
     def menu_line(self) -> str:
         if self.destination == "town":
             return messages.MENU_TOWN.format(town=self.town.display_name)
-        return {"hint": messages.MENU_HINT, "postcode_picker": messages.LOCATION_UNKNOWN_CARD,
-                "picker": messages.MENU}[self.destination]
+        return messages.MENU_HINT if self.destination == "hint" else messages.MENU
 
 
 class OrderingLinks:
@@ -33,17 +32,19 @@ class OrderingLinks:
         self.locate = locate
 
     async def build(self, sender: str, *, town: CatalogueTown | None = None,
-                    hint: str | None = None, postcode_picker: bool = False) -> OrderingLink | None:
+                    hint: str | None = None) -> OrderingLink | None:
         if town:
             destination = "town"
         elif hint:
             destination = "hint"
         else:
-            destination = "postcode_picker" if postcode_picker else "picker"
+            destination = "picker"
         try:
             url = await self._storefront.link(town.town_slug if town else None)
             if hint:
                 url = f"{url}&hint={hint}"
+            elif destination == "picker":
+                url = f"{url}&browse=towns"
             url = await self.with_entry(url, sender)
             return OrderingLink(url, destination, town)
         except Exception as exc:
