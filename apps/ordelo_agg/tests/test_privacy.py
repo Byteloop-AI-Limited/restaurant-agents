@@ -78,8 +78,9 @@ async def test_ordinary_offers_question_still_uses_discovery():
     app, wa = build(model=model, discovery=discovery)
     await deliver(app, wa, "Any offers on pizza?")
     assert discovery.read.await_count == 1
-    assert "Here is a pizza" in wa.sent[-1]["text"]
-    assert "privacy#" not in wa.sent[-1]["text"]
+    welcome, location = wa.sent
+    assert "Here is a pizza" in welcome["text"]
+    assert all("privacy#" not in card["text"] for card in (welcome, location))
 
 
 async def test_active_order_policy_does_not_fetch_or_expose_order():

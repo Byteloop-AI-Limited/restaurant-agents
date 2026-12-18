@@ -77,16 +77,15 @@ async def test_named_first_message_answers_question_without_resolving_shopping_l
     app, wa = build(db=db, model=model, discovery=lookup)
     await deliver(app, wa, "Do you cover Bromley?")
     await deliver(app, wa, "Do you cover Bromley?")
-    sent, = wa.sent
-    assert sent["text"] == (
-        "Hi, Priya! I’m Ordelo’s AI assistant, and I’m here to help with your delivery or collection order. "
-        "Ask me what’s on the menu or which restaurants are open."
-        "\n\nI can keep you posted here on orders you start from my menu link."
-        "\n\nReady to have a look? Tap Open menu below."
+    welcome, location = wa.sent
+    assert location["location_request"] is True
+    assert welcome["text"] == (
+        "Hi Priya! I’m Ordelo’s AI assistant. Looking for food nearby? Type your postcode or tap Open Menu to browse by town."
         "\n\nYes, we cover Bromley."
     )
-    assert [button.title for button in sent["buttons"]] == ["Open menu"]
-    assert not [name for name, _ in db.requests if name.startswith(("ordelo_wa_entry", "ordelo_wa_profile"))]
+    assert welcome["button"] == "Open Menu"
+    assert "/town?via=wa&browse=towns" in welcome["url"]
+    assert not [name for name, _ in db.requests if name == "ordelo_wa_profile_town"]
     observed = await state(app)
     assert any(isinstance(msg, HumanMessage) and msg.content == "Do you cover Bromley?" for msg in observed["messages"])
     assert any(msg.content == "Call tool send_welcome_message" for msg in observed["messages"])
@@ -115,7 +114,7 @@ async def test_order_event_without_send_is_seen_by_next_turn():
     await deliver(app, wa, "Hi")
     ticket = event(db, await runner(app).threads.current(PHONE), 1)
     wake(app, ticket)
-    assert len(wa.sent) == 1 and len(model.inputs) == 1
+    assert len(wa.sent) == 2 and len(model.inputs) == 1
     assert (await state(app))["retain_thread"]
     assert db.finished == [{"p_ticket": ticket, "p_accepted": True}]
     await deliver(app, wa, "Any news?", mid="w2")
@@ -141,7 +140,7 @@ async def test_duplicate_and_older_versions_do_not_send_or_change_retention(term
     snapshot = await state(app)
     assert snapshot["linked_orders"][ORDER]["version"] == 7 and not snapshot["retain_thread"]
     assert not (await state(app, OTHER)).get("linked_orders")
-    assert len(wa.sent) == 3 and wa.sent[-1]["text"] == update_text
+    assert len(wa.sent) == 5 and wa.sent[-1]["text"] == update_text
     assert [request["p_accepted"] for request in db.finished] == [True, False, False]
 
 
@@ -223,9 +222,10 @@ async def test_first_reply_without_welcome_call_still_sends_the_named_welcome():
     model = FakeModel(call("send_options", text="Yes, we cover Bromley.", options=["Open menu"]))
     app, wa = build(model=model)
     await deliver(app, wa, "Do you cover Bromley?")
-    sent, = wa.sent
-    assert sent["text"].startswith("Hi, Priya! I’m Ordelo’s AI assistant")
+    sent, location = wa.sent
+    assert sent["text"].startswith("Hi Priya! I’m Ordelo’s AI assistant")
     assert "Yes, we cover Bromley." in sent["text"]
+    assert sent["button"] == "Open Menu" and location["location_request"]
     assert (await state(app))["welcomed"]
 
 
@@ -234,7 +234,7 @@ async def test_welcomed_chat_never_gets_a_second_welcome():
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
     await deliver(app, wa, "Hi again", mid="w2")
-    assert len(wa.sent) == 1
+    assert len(wa.sent) == 2
 
 
 async def test_stale_consent_failure_makes_one_attempt():
@@ -277,7 +277,7 @@ async def test_concurrent_wakes_are_processed_in_claim_order():
     claims = [args["p_ticket"] for name, args in db.requests if name == "ordelo_wa_order_event_claim"]
     assert claims == [v1, v2]
     assert db.finished == [{"p_ticket": v1, "p_accepted": True}, {"p_ticket": v2, "p_accepted": True}]
-    assert [sent["text"] for sent in wa.sent[1:]] == [
+    assert [sent["text"] for sent in wa.sent[2:]] == [
         "The restaurant has accepted your order. We're assigning a rider and will keep you updated.", "The restaurant is preparing your food.",
     ]
     assert (await state(app))["linked_orders"][ORDER]["version"] == 2

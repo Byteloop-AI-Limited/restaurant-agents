@@ -133,7 +133,7 @@ async def test_order_stop_runs_directly_without_a_card(text):
     await deliver(app, wa, text)
     assert db.stops == ["ordelo_wa_stop"] and not hasattr(db, "withdrawals") and model.inputs == []
     ack, = wa.sent
-    assert ack["text"] == progress.STOP and [button.title for button in ack["buttons"]] == ["Open menu"]
+    assert ack["text"] == progress.STOP and ack["button"] == "Open menu"
     never_stop_ui(wa)
 
 

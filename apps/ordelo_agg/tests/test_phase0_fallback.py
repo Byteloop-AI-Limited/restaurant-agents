@@ -75,4 +75,4 @@ async def test_successful_turn_sends_no_fallback():
     app, wa = build(db=ReceiptDb(), model=FakeModel(AIMessage(content="", tool_calls=[
         {"name": "send_welcome_message", "args": {}, "id": "w"}])))
     await deliver(app, wa, "hi")
-    assert all(row["text"] != TURN_FAILED for row in wa.sent) and len(wa.sent) == 1
+    assert all(row["text"] != TURN_FAILED for row in wa.sent) and len(wa.sent) == 2

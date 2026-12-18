@@ -59,10 +59,9 @@ from restaurant_agent_runtime.rest_agent.agents.agent_harness import update_cust
 
 from ordelo_wa_agent import messages, privacy, progress
 from ordelo_wa_agent.consent import ConsentIssuer, EXPIRED, NO_ACK, YES_ACK, token_hash
-from ordelo_wa_agent.discovery import DiscoveryChoice
+from ordelo_wa_agent.discovery import CatalogueTown, DiscoveryChoice, MenuTownResult
 from ordelo_wa_agent.menu_navigation import (
     HINT_TTL,
-    MENU_TITLES,
     MENU_TTL,
     MenuAction,
     MenuCallback,
@@ -196,6 +195,8 @@ Use an action tool for the reply. On a new chat call send_welcome_message after 
 the opening question. Supply only the compact factual answer, without another greeting or updates disclosure.
 Use send_menu_link for a new-order menu or shopping location. Supply town only when the customer explicitly states
 or chooses a shopping location. A question about a branch, town, or old order by itself does not change that location.
+If the customer just wants to browse, open the town chooser without asking for a postcode, pin or town in chat.
+For an area-wide question about what's open, use a known shopping area or ask which town only when needed.
 Named restaurants can be discussed using verified facts. All shopping buttons open the relevant town or picker;
 never ask the customer to pick a restaurant in chat or claim that a menu button opens a particular branch.
 Never put URLs, credentials, or verification codes into conversational answers.
@@ -232,7 +233,7 @@ order, instead greet once by name if known, acknowledge the payment and state th
 never call it confirmed or accepted before the restaurant accepts it, and do not repeat a receipt's full list.
 Call update_customer only when a system message in this exact turn supplies the order event, never in response to a
 customer's own message, and never by reusing an earlier order event still visible in the conversation.
-The customer may supply a postcode separately; an eligibility tool receives it without a model argument.
+If multiple postcodes are supplied, ask which one to use. A single postcode may be supplied separately; an eligibility tool receives it without a model argument.
 While an order is open, never send a menu link or start, switch, copy or transfer an order. Browsing restaurants,
 dishes, prices and opening hours is fine: use the discovery tools and keep the open order unchanged. Never offer
 or suggest a menu link, a new order or ordering separately while an order is open; offer to show restaurants, dishes
@@ -376,6 +377,7 @@ class RunContext:
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
     menu_callback: MenuCallback | None = field(default=None, repr=False)
     menu_intent: MenuAction | Literal["postcode", "pin"] | None = None
+    menu_match: MenuTownResult | None = None
     check_status: bool = False
     check_order: str | None = None
     message_id: str | None = field(default=None, repr=False)
@@ -510,19 +512,6 @@ class ConversationActions:
         self.clock = clock
         self.threads = None
 
-    async def menu_buttons(self, context: RunContext, text: str, *names: MenuAction) -> MenuCard | None:
-        callbacks = [MenuCallback.issue(name) for name in names]
-        sent = await (context.wa_client or self.wa).send_message(
-            to=context.sender, text=text,
-            buttons=[Button(title=MENU_TITLES[data.action], callback_data=data.model_dump_json())
-                     for data in callbacks],
-        )
-        message_id = getattr(sent, "id", None)
-        if message_id:
-            return {"context": message_id, "expires": context.now.timestamp() + MENU_TTL,
-                    "tokens": {data.action: token_hash(data.token).hex() for data in callbacks}}
-        return None
-
     async def text_reply(self, context: RunContext, state: AgentState, text: str, *,
                          check_status: bool = False) -> AgentState:
         """Seam 1: while an order is in progress, never Open menu. After the payment receipt (reply_to_msg_id) the
@@ -535,12 +524,15 @@ class ConversationActions:
                 buttons=[Button(title="Check status", callback_data=button_payload("/OrdeloOption", label="Check status"))],
             )
             return {}
+        if context.privacy_only:
+            await (context.wa_client or self.wa).send_message(to=context.sender, text=text)
+            return {}
         if context.check_status:
             if context.status_checked and len(context.status_orders) > 1:
                 await self.status_choices(context, text, context.status_orders)
                 return {}
             if context.status_checked and not context.status_orders and not in_progress(state):
-                return await self.menu(context, state)
+                return await self.menu(context, state, picker=True, answer=text)
             await (context.wa_client or self.wa).send_message(
                 to=context.sender, text=text, reply_to_message_id=quote_for(state, context.check_order or state.get("selected_order")))
             return {}
@@ -565,7 +557,8 @@ class ConversationActions:
         if context.offer_finder:
             await self.find_order(context, text)  # after a no-access status: Find order instead of Open menu
             return {}
-        return {"menu_open_card": await self.menu_buttons(context, text, "open_menu")}
+        await self.shopping_card(context, text, optional=True)
+        return {}
 
     async def status_choices(self, context: RunContext, text: str, orders: list[dict]) -> None:
         """Send up to ten authorized order references, as reply buttons or a list."""
@@ -601,58 +594,111 @@ class ConversationActions:
             return None
         return await self.town(town) if isinstance(town, str) and town else None
 
+    async def menu_location(self, context: RunContext) -> MenuTownResult:
+        async def suggestion():
+            if context.pin is None or context.postcode:
+                return context.postcode
+            try:
+                async with asyncio.timeout(2):
+                    return await self.links.locate(
+                        getattr(context.pin, "latitude", None), getattr(context.pin, "longitude", None),
+                    )
+            except Exception:
+                return None
+
+        if self.discovery is None:
+            return MenuTownResult(status="unavailable")
+        try:
+            result, context.postcode = await asyncio.gather(
+                self.discovery.resolve_menu_town(postcode=context.postcode, pin=context.pin), suggestion(),
+            )
+            return result
+        except Exception as exc:
+            logger.warning("ordelo_wa: menu lookup failed error_type={}", type(exc).__name__)
+            return MenuTownResult(status="unavailable")
+
+    async def shopping_card(self, context: RunContext, text: str, *, town: CatalogueTown | None = None,
+                            hint: str | None = None, welcome: bool = False, optional: bool = False,
+                            fallback: str = "") -> None:
+        wa = context.wa_client or self.wa
+        link = await self.links.build(context.sender, town=town, hint=hint)
+        if link is None:
+            await wa.send_message(to=context.sender, text=text if optional else messages.ENTRY_UNAVAILABLE)
+        elif welcome:
+            await send_url_card(wa, to=context.sender, url=link.url, body=text, title="Open Menu")
+        else:
+            image = None
+            if not optional:
+                try:
+                    image = await self.storefront.menu_image()
+                except Exception:
+                    pass
+            await send_menu_card(wa, to=context.sender, url=link.url, body=text or fallback or link.menu_line(), image=image)
+
+    async def request_menu_location(self, context: RunContext, text: str) -> AgentState:
+        try:
+            sent = await (context.wa_client or self.wa).request_location(to=context.sender, text=text)
+        except Exception as exc:
+            # A transport error may follow provider acceptance, so do not resend the request.
+            logger.warning("ordelo_wa: location request unavailable error_type={}", type(exc).__name__)
+            return {}
+        if message_id := getattr(sent, "id", None):
+            return {"location_request": {"context": message_id, "expires": context.now.timestamp() + MENU_TTL}}
+        return {}
+
+    async def browse_welcome(self, context: RunContext, text: str) -> AgentState:
+        try:
+            await self.shopping_card(context, text, welcome=True)
+        except Exception as exc:
+            logger.warning("ordelo_wa: welcome menu unavailable error_type={}", type(exc).__name__)
+        return await self.request_menu_location(context, messages.WELCOME_LOCATION)
+
     async def menu(self, context: RunContext, state: AgentState, *, town: str | None = None,
                    answer: str = "", welcome: str = "", picker: bool = False) -> AgentState:
+        body = "\n\n".join(filter(None, (welcome, answer)))
         if in_progress(state):
             # Seam 2: every menu path ends here; no hint, town lookup or menu card while an order is open.
             order = open_order(state)
             mode = "collection" if order and order["flags"]["collection"] else "delivery"
             refusal = messages.ORDER_IN_PROGRESS.format(mode=mode)
-            return await self.text_reply(context, state, "\n\n".join(filter(None, (welcome, answer, refusal))))
+            return await self.text_reply(context, state, body if context.menu_intent and answer else
+                                         "\n\n".join(filter(None, (body, refusal))))
         updates: AgentState = {"menu_location_card": None}
+        if context.menu_intent == "share_location" and answer:
+            return {**updates, **await self.request_menu_location(context, answer)}
         hint = None
         resolved = None
-        postcode_picker = False
+        failure = None
         request = state.get("location_request")
         if request:
             updates["location_request"] = {**request, "used": True}
-        if picker:
+        if picker or context.menu_intent in {"open_menu", "browse_towns", "share_location"}:
             pass
         elif context.postcode or context.menu_intent in {"pin", "postcode"}:
-            hint = await self.links.create_hint(context.postcode)
-            picker, postcode_picker = True, not hint
-            updates.update(shopping_town=None, shopping_hint={
+            match = context.menu_match or await self.menu_location(context)
+            resolved = match.town
+            if resolved:
+                hint = await self.links.create_hint(context.postcode)
+            else:
+                failure = messages.MENU_FAILURES.get(match.status)
+            updates.update(shopping_town=resolved.town_slug if resolved else None, shopping_hint={
                 "token": hint, "expires": context.now.timestamp() + HINT_TTL,
-            })
+            } if hint else {})
         elif town:
             resolved = await self.town(town)
             updates.update(shopping_town=resolved.town_slug if resolved else None, shopping_hint={})
-            picker = resolved is None
+        elif stored_town := state.get("shopping_town"):
+            resolved = await self.town(stored_town)
+            stored_hint = state.get("shopping_hint") or {}
+            if resolved and stored_hint.get("expires", 0) > context.now.timestamp():
+                hint = stored_hint.get("token")
         elif stored_hint := state.get("shopping_hint"):
             if stored_hint.get("expires", 0) > context.now.timestamp():
                 hint = stored_hint.get("token")
-            picker, postcode_picker = not hint, not hint
-        elif stored_town := state.get("shopping_town"):
-            resolved = await self.town(stored_town)
         else:
             resolved = await self.saved_town(context.sender)
 
-        body = "\n\n".join(part for part in (welcome, answer) if part)
-        if not (picker or hint or resolved):
-            text = "\n\n".join(filter(None, (body, messages.LOCATION_CHOICES)))
-            updates["menu_location_card"] = await self.menu_buttons(context, text, "share_location", "browse_towns")
-            return updates
-
-        link = await self.links.build(context.sender, town=resolved, hint=hint, postcode_picker=postcode_picker)
-        if link is None:
-            await (context.wa_client or self.wa).send_message(to=context.sender, text="\n\n".join(filter(None, (body, messages.ENTRY_UNAVAILABLE))))
-            return updates
-        try:
-            image = await self.storefront.menu_image()
-        except Exception:
-            image = None
-        text = "\n\n".join(filter(None, (body, link.menu_line())))
-        await send_menu_card(context.wa_client or self.wa, to=context.sender, url=link.url, body=text, image=image)
+        await self.shopping_card(context, body, town=resolved, hint=hint, welcome=bool(welcome), fallback=failure or "")
         return updates
 
     async def find_order(self, context: RunContext, body: str = messages.ORDER_FINDER) -> None:
@@ -735,6 +781,9 @@ def _tools(actions: ConversationActions) -> list:
                 context.postcode = await actions.links.locate(
                     getattr(context.pin, "latitude", None), getattr(context.pin, "longitude", None),
                 )
+            if (operation in {"restaurants_in_town", "search_menu"} and not kwargs.get("town_slug")
+                    and not kwargs.get("rest_ref") and not context.postcode):
+                kwargs["town_slug"] = runtime.state.get("shopping_town")
             return await actions.discovery.read(DiscoveryChoice(operation=operation, **kwargs),
                                                 postcode=context.postcode)
         except Exception as exc:
@@ -747,8 +796,8 @@ def _tools(actions: ConversationActions) -> list:
         return await lookup(runtime, "list_towns")
 
     @tool
-    async def restaurants_in_town(runtime: Rt, town: str) -> dict:
-        """List restaurants in the named town."""
+    async def restaurants_in_town(runtime: Rt, town: str | None = None) -> dict:
+        """List restaurants in the named town or the current shopping town."""
         return await lookup(runtime, "restaurants_in_town", town_slug=town)
 
     @tool
@@ -801,7 +850,7 @@ def _tools(actions: ConversationActions) -> list:
         """Welcome the customer, optionally answering a real opening question. Set open_menu for a menu request.
         Provide town only for an explicitly requested shopping location."""
         name = messages.display_name(runtime.state.get("wa_name"))
-        greeting = messages.GREETING_NAMED.format(name=name) if name else messages.GREETING
+        greeting = f"Hi {name.split()[0]}!" if name else messages.GREETING
         content = next((msg.content for msg in reversed(runtime.state["messages"]) if isinstance(msg, HumanMessage)), "")
         if isinstance(content, str) and GREETING_ONLY.fullmatch(content.strip()):
             open_menu, answer, town = False, "", None
@@ -809,18 +858,19 @@ def _tools(actions: ConversationActions) -> list:
         if context.privacy_answer:
             answer = "\n\n".join(filter(None, (privacy.without_urls(answer), context.privacy_answer)))
         active_order = in_progress(state)
-        menu_requested = bool(open_menu or context.menu_intent or town)
-        paragraphs = [f"{greeting} {messages.WELCOME_INTRO}",
-                      messages.WELCOME_ACTIVE_ORDER if active_order else messages.WELCOME_UPDATES]
-        if not (active_order or menu_requested or context.offer_finder or context.check_status):
-            paragraphs.append(messages.WELCOME_MENU)
-        if menu_requested:
-            updates = await actions.menu(context, state, town=town, answer=answer, welcome="\n\n".join(paragraphs),
-                                         picker=context.menu_intent == "browse_towns")
+        welcome = f"{greeting} {messages.WELCOME_INTRO}"
+        location = bool(context.postcode or context.menu_intent == "pin" or town)
+        if active_order and (open_menu or context.menu_intent or town):
+            updates = await actions.menu(context, state, answer=answer, welcome=welcome)
+        elif not (active_order or context.offer_finder or context.check_status or context.privacy_only):
+            if not location and context.menu_intent != "share_location":
+                welcome += f" {messages.WELCOME_BROWSE}"
+                updates = await actions.browse_welcome(context, "\n\n".join(filter(None, (welcome, answer))))
+            else:
+                updates = await actions.menu(context, state, town=town, answer=answer, welcome=welcome)
         else:
-            if answer:
-                paragraphs.append(answer)
-            updates = await actions.text_reply(context, state, "\n\n".join(paragraphs))
+            body = "\n\n".join(filter(None, (welcome, answer or (messages.WELCOME_ACTIVE_ORDER if active_order else ""))))
+            updates = await actions.text_reply(context, state, body)
         return Command(update={**updates, "welcomed": True, "messages": [
             ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id),
         ]})
@@ -829,7 +879,8 @@ def _tools(actions: ConversationActions) -> list:
     async def send_menu_link(runtime: Rt, town: str | None = None, answer: str = "") -> Command:
         """Open the shopping location. Optionally give a separate factual answer. Supply town only when explicitly
         chosen for shopping. The app selects the button and the wording that describes its destination."""
-        updates = await actions.menu(runtime.context, runtime.state, town=town, answer=answer)
+        updates = await actions.menu(runtime.context, runtime.state, town=town, answer=answer,
+                                     picker=runtime.context.check_status)
         return Command(update={**updates, "messages": [ToolMessage(NO_RESPONSE, tool_call_id=runtime.tool_call_id)]})
 
     @tool
@@ -845,7 +896,7 @@ def _tools(actions: ConversationActions) -> list:
             await actions.status_choices(runtime.context, text, runtime.context.status_orders)
             updates = {}
         elif runtime.context.check_status and runtime.context.status_checked and not runtime.context.status_orders:
-            updates = await actions.menu(runtime.context, runtime.state)
+            updates = await actions.menu(runtime.context, runtime.state, picker=True, answer=text)
         else:
             updates = await actions.text_reply(runtime.context, runtime.state, text,
                                                check_status="Check status" in (options or []))
@@ -940,7 +991,12 @@ def _tools(actions: ConversationActions) -> list:
 def customer_input(text: str, *, pin=None) -> tuple[str, dict]:
     """Prepare the graph input. Only one-use credentials and the lookup postcode leave the model transcript."""
     token = TOKEN.search(text)
-    postcode = POSTCODE_IN_TEXT.search(text)
+    matches = list(POSTCODE_IN_TEXT.finditer(text))
+    postcode = matches[0] if len(matches) == 1 else None
+    location_answer = postcode and re.fullmatch(
+        r"(?:(?:my\s+)?post\s*code(?:\s+is)?\s*:?\s*|(?:show\s+)?menus?\s+near\s+)?",
+        text[:postcode.start()].lstrip(), re.I,
+    ) and not text[postcode.end():].strip(" .!?\t\r\n")
     stop_scope = stop_intent(text)
     if stop_scope and text.strip().casefold().strip(".!?") not in {"stop", "unsubscribe"} and privacy.informational(text):
         stop_scope = None  # a question about opting out is not an instruction to stop
@@ -949,7 +1005,7 @@ def customer_input(text: str, *, pin=None) -> tuple[str, dict]:
         "token": token[2] if token else None,
         "postcode": f"{postcode[1].upper()} {postcode[2].upper()}" if postcode else None,
         "pin": pin,
-        "menu_intent": ("postcode" if POSTCODE_IN_TEXT.fullmatch(text.strip()) else
+        "menu_intent": ("postcode" if location_answer else
                         {"open menu": "open_menu", "browse towns": "browse_towns"}.get(text.strip().casefold())),
         "stop_scope": stop_scope,
     }
@@ -1018,6 +1074,7 @@ def build_graph(actions: ConversationActions):
             return {}  # one lifecycle attempt per stale run; a refused or failed tool never loops
         local = context.now.astimezone(ZoneInfo("Europe/London"))
         extra = f" London turn time is {local.isoformat()} ({local.tzname()})."
+        menu_instruction = ""
         trail: list = []  # a reminder AFTER the history, where it outweighs repeated earlier replies
         if context.privacy_answer:
             extra += " Answer the order status only; the app will attach the separate privacy answer."
@@ -1026,6 +1083,31 @@ def build_graph(actions: ConversationActions):
             extra += f" This is a stale-thread request. Call {name}."
         elif not state.get("welcomed") and not context.check_status:
             extra += " This chat still needs its welcome."
+        if context.menu_intent:
+            if in_progress(state):
+                menu_instruction = "The customer has an active order. Explain that you can send a menu link after it finishes."
+            elif context.menu_intent in {"postcode", "pin"}:
+                context.menu_match = context.menu_match or await actions.menu_location(context)
+                match = context.menu_match
+                facts = {"outcome": match.status, "town": match.town.display_name if match.town else None}
+                logger.info("ordelo_wa: menu lookup source={} outcome={} town={}", context.menu_intent,
+                            match.status, match.town.town_slug if match.town else None)
+                menu_instruction = (f"Menu lookup: {json.dumps(facts, ensure_ascii=False)}. "
+                                    "For a match, tell the customer they can browse restaurants in that town. "
+                                    "Otherwise explain the lookup outcome and offer the town chooser. "
+                                    "Outside coverage means the location is outside the area we can match to a town. "
+                                    "Do not state a distance or make claims about individual restaurant locations.")
+            elif context.menu_intent == "share_location":
+                menu_instruction = "Ask the customer to share a pin using the attached WhatsApp location request."
+            else:
+                menu_instruction = "The button opens a town chooser. Invite the customer to browse by town."
+            menu_instruction += (
+                " Write one short customer-facing sentence in British English. Use only these facts. "
+                " Leave out internal steps such as lookup or verification. "
+                "Do not greet, ask a question, include a URL, or mention delivery eligibility, opening hours or unrelated orders."
+            )
+        elif context.postcode:
+            extra += " The customer supplied a postcode. It is available to your tools. Do not ask them to repeat it."
         if context.check_status:
             extra += (" This is a Check status selection: call order_status "
                       + (f"for {context.check_order}." if context.check_order else "with all_orders=true."))
@@ -1071,11 +1153,18 @@ def build_graph(actions: ConversationActions):
         try:
             if bound is None:
                 raise RuntimeError("No conversation model configured")
-            model_for_turn = actions.model.bind_tools([event_tool] if context.event else tools)
-            response = await asyncio.wait_for(model_for_turn.ainvoke(
-                [SystemMessage(content=PROMPT + extra), *history, *trail]), MODEL_TIMEOUT)
+            if menu_instruction:
+                # Transport and destination are already settled. Unrelated chat history can skew this short caption.
+                model_for_turn = actions.model
+                model_input = [SystemMessage(content=menu_instruction), HumanMessage(content="Write the WhatsApp reply.")]
+            else:
+                model_for_turn = actions.model.bind_tools([event_tool] if context.event else tools)
+                model_input = [SystemMessage(content=PROMPT + extra), *history, *trail]
+            response = await asyncio.wait_for(model_for_turn.ainvoke(model_input), MODEL_TIMEOUT)
         except Exception as exc:
             logger.warning("ordelo_wa: model failed error_type={}", type(exc).__name__)
+            if context.menu_intent and state.get("welcomed"):
+                return await actions.menu(context, state)
             return {}
         calls = response.tool_calls
         latest = next((msg.content for msg in reversed(history) if isinstance(msg, HumanMessage)), "")
@@ -1094,6 +1183,15 @@ def build_graph(actions: ConversationActions):
                 return {}  # nothing was sent; the runner sends and records the fallback (Q1)
         elif context.stale:
             calls = [call for call in calls if call["name"] == name][:1]
+        elif context.menu_intent and not context.token_kind:
+            # Input validation chose the action. The model supplies the body but cannot change the destination.
+            name = "send_menu_link" if state.get("welcomed") else "send_welcome_message"
+            reply = next((call["args"].get("answer") or call["args"].get("text") for call in calls
+                          if call["name"] in {"send_menu_link", "send_options", "send_welcome_message"}), None)
+            if not reply and isinstance(response.content, str):
+                reply = response.content
+            answer = privacy.without_urls(reply[:900]) if isinstance(reply, str) and "?" not in reply else ""
+            calls = [{"name": name, "args": {"answer": answer}, "id": f"menu-{secrets.token_hex(6)}", "type": "tool_call"}]
         elif bare_greeting:
             calls = [call for call in calls if call["name"] == "send_welcome_message"][:1]
             if not calls:
@@ -1251,40 +1349,15 @@ def build_graph(actions: ConversationActions):
                 return {key: None}
             return {key: None, "location_request": {**request, "used": True} if request else {}}
         if context.pin is not None:
-            if request:
-                if request.get("used") or request["expires"] <= now:
-                    return {}
-                if context.callback_context and context.callback_context != request["context"]:
-                    return {}
-            elif context.callback_context:
-                return {}  # an unrecognized reply cannot revive a request from a prior thread
+            if context.callback_context and (
+                not request or request.get("used") or request["expires"] <= now
+                or context.callback_context != request["context"]
+            ):
+                return {}  # a quoted pin must belong to an outstanding request
             context.menu_intent = "pin"
             return {"location_request": {**request, "used": True} if request else {},
                     "menu_location_card": None}
         return {}
-
-    async def send_menu(state: AgentState, runtime: Runtime[RunContext]) -> dict:
-        context = runtime.context
-        if in_progress(state):
-            return await actions.menu(context, state)  # the refusal: no location request, geocoding or menu card
-        if context.menu_intent == "share_location":
-            try:
-                sent = await (context.wa_client or actions.wa).request_location(to=context.sender, text=messages.REQUEST_LOCATION)
-                if sent.id:
-                    return {"location_request": {"context": sent.id, "expires": context.now.timestamp() + MENU_TTL}}
-            except Exception as exc:
-                logger.warning("ordelo_wa: location request unavailable error_type={}", type(exc).__name__)
-            return await actions.menu(context, state, picker=True)
-        if context.menu_intent == "pin":
-            try:
-                context.postcode = await actions.links.locate(
-                    getattr(context.pin, "latitude", None), getattr(context.pin, "longitude", None),
-                )
-            except Exception as exc:
-                logger.warning("ordelo_wa: postcode lookup unavailable error_type={}", type(exc).__name__)
-            if not state.get("welcomed"):
-                return {}  # the model still owns the first welcome
-        return await actions.menu(context, state, picker=context.menu_intent == "browse_towns")
 
     async def release(state: AgentState, runtime: Runtime[RunContext]) -> dict:
         """A private detail (check code, order details, private page link): a fixed send, recorded for the model
@@ -1313,8 +1386,6 @@ def build_graph(actions: ConversationActions):
             return "stop_request"
         if context.menu_callback or (context.pin is not None and not context.token_kind):
             return "validate_menu"
-        if context.menu_intent and _state.get("welcomed") and not context.token_kind:
-            return "send_menu"
         return "redeem" if context.token_kind else "model"
 
     def next_after_redeem(_state: AgentState, runtime: Runtime[RunContext]) -> str:
@@ -1364,10 +1435,7 @@ def build_graph(actions: ConversationActions):
         return await execute(request)
 
     def next_after_menu_validation(_state: AgentState, runtime: Runtime[RunContext]) -> str:
-        return "send_menu" if runtime.context.menu_intent else END
-
-    def next_after_menu(state: AgentState, runtime: Runtime[RunContext]) -> str:
-        return "model" if runtime.context.menu_intent == "pin" and not state.get("welcomed") else END
+        return "model" if runtime.context.menu_intent else END
 
     graph = StateGraph(AgentState, context_schema=RunContext)
     graph.add_node("record", lambda _state: {})
@@ -1378,20 +1446,18 @@ def build_graph(actions: ConversationActions):
     graph.add_node("callback", choice)
     graph.add_node("stop_request", stop_request)
     graph.add_node("validate_menu", validate_menu)
-    graph.add_node("send_menu", send_menu)
     graph.add_node("send_private_details", release)
     graph.add_conditional_edges(START, start, [
-        "model", "redeem", "callback", "send_private_details", "validate_menu", "send_menu", "stop_request",
+        "model", "redeem", "callback", "send_private_details", "validate_menu", "stop_request",
     ])
     graph.add_edge("stop_request", END)
     graph.add_conditional_edges(
-        "validate_menu", next_after_menu_validation, ["send_menu", END],
+        "validate_menu", next_after_menu_validation, ["model", END],
     )
     graph.add_conditional_edges("model", next_after_model, ["tools", END])
     graph.add_conditional_edges("tools", next_after_tools, ["model", END])
     graph.add_conditional_edges("redeem", next_after_redeem, ["stop_request", END])
     graph.add_edge("record", END)
     graph.add_edge("callback", END)
-    graph.add_conditional_edges("send_menu", next_after_menu, ["model", END])
     graph.add_edge("send_private_details", END)
     return graph
