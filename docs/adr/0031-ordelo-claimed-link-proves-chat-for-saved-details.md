@@ -41,6 +41,11 @@ start it.
   link can see that chat's saved address when the postcode matches.
 - The code check now applies to every web delivery checkout, so its volume and
   WhatsApp sends grow with plain web traffic.
+- **Amended 19 December 2026 (OrdeloAgent ADR 0025, plan `plans/web-customer-contact`):**
+  saved details now hold the customer's name and phone as well as the address, and
+  they are offered for **collection** too, as contact only. Both proofs (the claimed
+  link and the code check) work in both modes. A collection checkout never clears the
+  last saved delivery postcode. Forget takes a scope (address, contact or all).
 
 ## References
 
