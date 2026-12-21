@@ -6,9 +6,9 @@ from importlib import import_module
 from restaurant_agent_runtime.config.bundle import load_settings_bundle
 
 # APP = "bnat"
-# APP = "elas"
+APP = "elas"
 # APP = "sfcs"
-APP = "ordelo_agg"
+# APP = "ordelo_agg"
 
 # %%
 
@@ -58,8 +58,8 @@ business_phone_number = wa_client.get_business_phone_number(
 # CALLBACK_URL = "https://rest-agent-test.ordelo.app/"
 # CALLBACK_URL = "https://bnat-agent.fly.dev/"
 # CALLBACK_URL = "https://sfcs-agent.fly.dev/"
-# CALLBACK_URL = "https://elas-agg.ordelo.app/"
-CALLBACK_URL = "https://ordelo-wa-agent.fly.dev/"  # APP = "ordelo_agg"
+CALLBACK_URL = "https://elas-agent.fly.dev/"
+# CALLBACK_URL = "https://ordelo-wa-agent.fly.dev/"  # APP = "ordelo_agg"
 
 if not CALLBACK_URL:
     raise ValueError("Set CALLBACK_URL before updating the selected app's Meta callback.")

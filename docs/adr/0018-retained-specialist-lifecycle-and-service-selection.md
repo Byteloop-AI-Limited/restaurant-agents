@@ -1,6 +1,7 @@
 # ADR-0018: Retained Specialist Lifecycle and Service Selection
 
 - Status: Accepted
+- Extended by: [ADR-0038](0038-failed-delivery-terminal-event.md) (Failed Delivery is a terminal event)
 - Date: 2026-08-13
 - Decision owners: Repository owner and maintainers
 - Amends: the customer `/reset` treatment described in ADR-0010's historical context

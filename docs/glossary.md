@@ -81,6 +81,15 @@ state does not belong in `CustomerMaster` or `AgentState`.
 
 ## D
 
+### Delivery Address Confirmation
+
+The customer's acceptance of the delivery address shown on the latest address
+confirmation card, given by tapping Yes or by replying with a simple yes
+("ok" and "I have updated the address" are not one). It applies only to the
+address on that card; any later address change makes the address unconfirmed
+again. A delivery order cannot reach the minimum-order value or menu without it.
+_Avoid_: address verified, address approved.
+
 ### Delivery-Instruction Update
 
 A saved revision of what a customer wants the rider to do for a linked
@@ -105,8 +114,11 @@ constructs or reaches this node.
 
 ### Escalation
 
-A request to pass a support issue from the Ordelo WhatsApp chat to Overwatch.
-It neither changes the order nor promises a reply.
+A request to pass a support issue about a customer's order to Overwatch, from
+the Ordelo WhatsApp chat or a restaurant's own chat. It records a Support Case
+for review; it neither changes the order, cancels it nor refunds it, and does
+not promise a reply.
+_Avoid_: complaint (see Restaurant Feedback), ticket.
 
 ### External Bounded Context
 
@@ -138,6 +150,13 @@ specific brands of a multi-restaurant app via `only_for_rest_refs` (ADR-0024)
 regardless of whether the underlying tool would also guard against it.
 
 ## F
+
+### Failed Delivery
+
+A delivery that ended after pickup without reaching the customer, recorded by
+operations with a reason (first reason: refused by the customer). It is a
+terminal fulfilment outcome; it is neither a cancellation nor a refund.
+_Avoid_: cancelled delivery, undelivered.
 
 ### FoodOrder
 
