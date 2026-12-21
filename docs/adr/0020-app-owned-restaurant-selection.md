@@ -1,6 +1,7 @@
 # ADR-0020: App-Owned Restaurant Selection for Multi-Brand Apps
 
 - Status: Accepted
+- Amended by: [ADR-0037](0037-elas-cutover-closes-legacy-threads.md) (open ELAS threads are closed at cutover)
 - Date: 2026-08-17
 - Decision owners: Restaurant platform owner and maintainers
 

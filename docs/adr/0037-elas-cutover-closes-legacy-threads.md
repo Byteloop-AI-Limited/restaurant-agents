@@ -1,0 +1,39 @@
+# ADR-0037: ELAS cutover closes legacy threads
+
+- Status: Accepted
+- Date: 2026-12-20
+- Decision owners: Restaurant platform owner and maintainers
+- Amends: [ADR-0020](0020-app-owned-restaurant-selection.md), the cutover consequence that in-flight `elai` threads
+  continue in the new app and are asked to choose a restaurant once
+
+## Context
+
+ADR-0020 assumed that after `ELAS_APP_URL` moves from the legacy `elai` deployment to `apps/elas`, a customer's open
+thread simply continues and lacks only `selected_rest_ref`. Both apps share the same `thread` table (keyed by agent
+`ELAS` and recipient) and the same LangGraph checkpoint tables. The new app would therefore load checkpoints written by
+a different graph (different node names, state keys and pending tasks). No checkpoint-compatibility test exists, and the
+failure mode is a broken first turn for a real customer.
+
+## Decision
+
+1. The owner chooses the switch time and performs the switch manually, only after the new app passes the plan's
+   testing gates.
+2. Immediately before the switch, the owner checks that ELAS has no order in progress (no delivery short of completed
+   or failed, no takeaway not yet collected, no paid order awaiting the restaurant).
+3. At the switch, every open `ELAS` thread is closed (`is_active = false`). Each customer's next message starts a new
+   thread on the new graph. Saved customer details live in `customer_master` and are unaffected.
+4. Legacy `elai` stays deployed without traffic for 48 hours as the rollback path. Rolling back flips `ELAS_APP_URL`,
+   the AWS callback setting and the Meta callback back; threads created by the new app are not reopened in `elai`.
+
+## Consequences
+
+- Customers lose prior chat context only; in a quiet window this is at most a greeting or a half-browsed menu.
+- No checkpoint migration or compatibility layer is built.
+- The cutover procedure in `docs/onboarding-new-fly-app.md` §7 and `apps/elas/DEPLOYMENT.md` gains the
+  drain check and the thread-closing step.
+
+## References
+
+- `plans/elas-move-and-delivery-support.md` (cutover runbook)
+- `packages/restaurant-agent-runtime/src/restaurant_agent_runtime/services/thread_management/thread_handler.py`
+- `elai/services/thread_management/` (legacy thread handler, same table)

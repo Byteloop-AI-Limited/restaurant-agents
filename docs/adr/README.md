@@ -32,9 +32,9 @@ decision; add a new ADR that supersedes it.
 | [0015](0015-app-owned-enquiry-menus.md) | Superseded | App-owned bounded enquiry menus |
 | [0016](0016-runtime-owned-operational-lookup-cache.md) | Accepted | Runtime-owned operational lookup cache |
 | [0017](0017-ordelo-owned-feedback-admin-notifications.md) | Accepted | Ordelo-owned feedback admin notifications |
-| [0018](0018-retained-specialist-lifecycle-and-service-selection.md) | Accepted | Retained specialist lifecycle and service selection |
+| [0018](0018-retained-specialist-lifecycle-and-service-selection.md) | Accepted | Retained specialist lifecycle and service selection (extended by 0038) |
 | [0019](0019-walocation-customer-rider-location-client-integration.md) | Accepted | WaLocation customer rider-location client integration |
-| [0020](0020-app-owned-restaurant-selection.md) | Accepted | App-owned restaurant selection for multi-brand apps |
+| [0020](0020-app-owned-restaurant-selection.md) | Accepted | App-owned restaurant selection for multi-brand apps (cutover consequence amended by 0037) |
 | [0021](0021-optional-standard-dine-in-node.md) | Accepted | Optional standard dine-in node |
 | [0022](0022-disable-webhook-signature-validation.md) | Accepted | Disable webhook signature validation |
 | [0023](0023-sectionlist-enquiry-menus.md) | Superseded | WhatsApp SectionList enquiry menus with an app-owned extra option |
@@ -50,6 +50,9 @@ decision; add a new ADR that supersedes it.
 | [0033](0033-ordelo-unpaid-checkouts-not-chat-orders.md) | Accepted | Unpaid checkouts are not chat orders; paid order-started chats |
 | [0034](0034-peer-application-diagnostics.md) | Accepted | Peer applications may provide their own diagnostic routes |
 | [0035](0035-retire-ordelo-whatsapp-stop-shortcut.md) | Accepted | Retire the Ordelo WhatsApp STOP shortcut; withdraw by intent (supersedes the STOP parts of 0028 and 0029) |
+| [0036](0036-shared-order-support-for-restaurant-chats.md) | Accepted | Restaurant chats share the order-support module with restaurant-order authorisation |
+| [0037](0037-elas-cutover-closes-legacy-threads.md) | Accepted | ELAS cutover closes legacy threads (amends the cutover consequence of 0020) |
+| [0038](0038-failed-delivery-terminal-event.md) | Accepted | Failed Delivery is a terminal fulfilment event (extends 0018) |
 
 ## Creating an ADR
 
