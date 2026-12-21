@@ -59,7 +59,7 @@ Two rules govern implementation:
 | D17 | Testing uses the local verification loop (`verify-test-order-local-setup`), driven by the implementing agent with the owner. ELAS has no separate WhatsApp account, so ELAS runs locally behind the Cloudflare tunnel and its callback URL is pointed at the local app for the run, as for `ordelo_agg` | Owner (Q15; 21 Dec 2026) |
 | D18 | The universal rider codes 77 (restaurant) and 44 (customer) stay, on every order | Owner, 21 Dec 2026 |
 | D19 | ELAS and CHKS are in `test` mode during the live ELAS run, and return to their earlier modes afterwards | Owner, 21 Dec 2026 |
-| D20 | `ordelo_stack` points at the local services before implementation starts, switched with `python -m ordelo_env` (database-operations skill) | Owner, 21 Dec 2026 |
+| D20 | `ordelo_stack` points at the local services before implementation starts, switched with `python -m ordelo_env` (database-operations skill). Port 3101 is kept for the ELAS app, so the two Ordelo chat services (`ordelo_wa_api`, `ordelo_agg_waba`) stay on prod | Owner, 21 Dec 2026 |
 
 Out of scope: the per-thread coordinator (architecture candidate 6); changes to how the card is charged; automatic
 refunds; rider payout (manual with Overwatch, including Failed Delivery); Restaurant Feedback changes; rider-location unification with the peer's ticketed pin.
@@ -328,9 +328,9 @@ Write report.md in <run_dir> (status, changes with file:line, tests and results,
 
 ### 7.3 Waves and packages
 
-**Before wave 0: `ordelo_stack` on local (D20).** Run `python -m ordelo_env status ordelo_stack`, start any local service that is down, then `plan` and `apply --to test`, one service per call.
+**Before wave 0: `ordelo_stack` on local (D20).** Run `python -m ordelo_env status ordelo_stack`, then `plan` and `apply --to test`, one service per call. Name the five services below; do not apply the alias, which includes the Ordelo chat.
 
-- State on 21 Dec 2026, 10:27 UTC: `ordelo_api`, `restaurant_frontend`, `telegram_rider`, `telegram_rest_admin` and `ordelo-backend` are on local. `ordelo_wa_api` and `ordelo_agg_waba` are still on prod because nothing was running on 3101; switch both once the peer is up there, and return both to prod before the ELAS run (§8.1).
+- State on 21 Dec 2026, 10:27 UTC: `ordelo_api`, `restaurant_frontend`, `telegram_rider`, `telegram_rest_admin` and `ordelo-backend` are on local. This step is done. `ordelo_wa_api` and `ordelo_agg_waba` stay on prod, because 3101 is kept for the ELAS app (D20).
 - **All restaurants' live traffic now runs on this machine**, not only ELAS. Keep the services, the tunnel and the machine up.
 - The local services reload on save, so the checkouts they run from (`~/bloop/OrdeloAgent` and `~/bloop/restaurant-frontend`) are live. Workers and the conductor work only in worktrees, the integration branch included. Move a served checkout to the integration branch only after G0 and G1 pass and the SQL is applied.
 - Return to prod with `apply --to prod ordelo_stack` only after the deployed-code gate passes (`verify-test-order-local-setup`, section 8).
@@ -394,7 +394,7 @@ OA-2 and OA-3 no longer share a file (`delivery_hooks.py` belongs to OA-3), so t
 - SFCS: use the existing shared test host sequentially for S11. Configure its test destination for the run, verify /identity says SFCS and verify both inbound WhatsApp and Ordelo-to-app hooks. Restore the observed mappings before starting BNAT or the peer. A dedicated ingress is needed only for simultaneous testing or if the shared route cannot be isolated. A green /healthz alone cannot identify the app serving 3101.
 - On the owner's source machine, verify current tunnel ingress and the actual identities at both ends. CHKS uses the canonical ELAS row, so it follows ELAS to the local app. Verify CHKS admin/rider routing and order brand with a fixture. The frontend has a CHKS config entry; menu data, callback registration, WABA display number, secret presence and deployed behavior still need verification. The shared presence of these paths in Git is insufficient for G2.
 - **ELAS run (D17).** ELAS has one WhatsApp account, the live one. During the run every message to it reaches the laptop, real customers included, and the local app shares the live threads. The owner picks a quiet time and starts the switch. The run is also the rehearsal of §9 and uses its drain and thread steps:
-  1. Record the current callback, `ELAS_APP_URL`, `ordelo_wa_api`, `ordelo_agg_waba` and BNAT routes and the ELAS and CHKS modes. Point the BNAT and Ordelo chat routes at their prod hosts first: they share port 3101, so any route left on test would land in the ELAS app.
+  1. Record the current callback, `ELAS_APP_URL`, `ordelo_wa_api`, `ordelo_agg_waba` and BNAT routes and the ELAS and CHKS modes. Check that the BNAT and Ordelo chat routes are on their prod hosts: they share port 3101, so a route left on test would land in the ELAS app.
   2. Check that ELAS and CHKS have no order in progress (§9 step 2), then set both to `test` mode with `ordelo_env` (D19). Customers can still chat, but no real order is accepted for either brand on any channel, web included, until the mode is restored.
   3. Start the app from `restaurant-agents`, with the tunnel running:
 
@@ -408,7 +408,7 @@ OA-2 and OA-3 no longer share a file (`delivery_hooks.py` belongs to OA-3), so t
   5. Switch `ELAS_APP_URL` (`elas_agent`) and the ELAS callback (`elas_waba`) to `https://elas-agg-test.ordelo.app`, and read both back. Send one message and one hook to prove both directions. Avoid saving code mid-turn: `--reload` restarts the app.
   6. Run the scenarios. Afterwards finish every test order, close the threads the new app opened (same preview and approval), and restore the callback, app URL, routes and modes. Read them back, and confirm that a fresh message gets a legacy reply. Restore on every exit, including a failed run.
 
-  Verify the peer’s side of S6, S9 and the refund wording in its own run on 3101 afterwards; the order data is already in the database.
+  Verify the peer’s side of S6, S9 and the refund wording in its own short run on 3101 after the ELAS run ends, and return its two routes to prod; the order data is already in the database.
 - For simulated payment, confirm the sender, exact test order, brand, TEST3100 configuration and payment backend before running S5. The current simulator chooses the sender’s latest order; restaurant mode alone does not scope that lookup. Bind simulation to an eligible test order for the active app before shared-traffic use. Verify that a different brand or live order stays untouched in offline tests. Recover the original routes and modes on every exit and prove effective values by read-back.
 
 - The chat: WhatsApp Web tab in the `10hith` Chrome profile (`wa_chat.py`), the kitchen and rider in Telegram Web
