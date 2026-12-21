@@ -18,12 +18,19 @@ failure mode is a broken first turn for a real customer.
 
 1. The owner chooses the switch time and performs the switch manually, only after the new app passes the plan's
    testing gates.
-2. Immediately before the switch, the owner checks that ELAS has no order in progress (no delivery short of completed
-   or failed, no takeaway not yet collected, no paid order awaiting the restaurant).
+2. Immediately before the switch, new messages and order starts are held back, and the owner checks that neither brand
+   (ELAS or CHKS) has an order in progress: no delivery short of completed or failed, no takeaway not yet collected, no
+   paid order awaiting the restaurant, and no unpaid checkout or pending hook that could still reopen the old flow.
 3. At the switch, every open `ELAS` thread is closed (`is_active = false`). Each customer's next message starts a new
    thread on the new graph. Saved customer details live in `customer_master` and are unaffected.
-4. Legacy `elai` stays deployed without traffic for 48 hours as the rollback path. Rolling back flips `ELAS_APP_URL`,
-   the AWS callback setting and the Meta callback back; threads created by the new app are not reopened in `elai`.
+4. Legacy `elai` stays deployed without traffic for 48 hours as the rollback path. Rolling back has the same problem in
+   reverse, because `elai` would load checkpoints written by the new graph. So a rollback also holds messages back,
+   drains in-flight orders, closes the open threads created by the new app, restores `ELAS_APP_URL`, the AWS callback
+   setting and the Meta callback, verifies the effective routing, and only then lets messages in.
+
+5. ELAS has one WhatsApp account, the live one, so the live test before the cutover uses it with the callback pointed at
+   a local app (owner, 21 Dec 2026). That run follows steps 2 to 4 in both directions: drain and close threads before
+   it starts, then drain, close and restore when it ends.
 
 ## Consequences
 
