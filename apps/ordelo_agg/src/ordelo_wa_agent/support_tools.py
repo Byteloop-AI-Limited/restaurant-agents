@@ -194,6 +194,7 @@ async def resend_receipt(progress, storefront, sender: str, order_number: str | 
         url = await progress.order_page_url(
             {"order_number": number, "town": data.get("town"), "milestone": {"state": data.get("state")}})
         if url:  # the order finder has no print button, so the hint goes only with the order page
+            url = f"{url}#receipt"
             card = f"{text}\n\n{print_hint(data, button=True)}"
             text = f"{text}\n\n{print_hint(data, button=False)}"
         else:

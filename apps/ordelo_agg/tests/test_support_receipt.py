@@ -97,7 +97,7 @@ async def test_an_order_outside_this_thread_is_left_to_sql():
 
 
 async def test_the_card_opens_the_order_page_or_the_finder():
-    for page, url in (("https://ordelo.app/p", "https://ordelo.app/p"), (None, "https://ordelo.app/orders/find")):
+    for page, url in (("https://ordelo.app/p", "https://ordelo.app/p#receipt"), (None, "https://ordelo.app/orders/find")):
         out, sent = await resend(page=page)
         assert out["result"] == "sent" and len(sent) == 1
         assert (sent[0]["buttons"].title, sent[0]["buttons"].url) == (RECEIPT_BUTTON, url)
@@ -120,7 +120,7 @@ async def test_a_receipt_too_long_for_a_card_goes_out_as_text():
              for n in range(60)]
     out, sent = await resend({**PAID, "items": items})
     assert out["result"] == "sent" and len(sent[0]["text"]) > CARD_BODY_MAX
-    assert "buttons" not in sent[0] and sent[0]["text"].endswith("/orders/x")
+    assert "buttons" not in sent[0] and sent[0]["text"].endswith("/orders/x#receipt")
     assert "open the link below" in sent[0]["text"] and RECEIPT_BUTTON not in sent[0]["text"]
 
 
