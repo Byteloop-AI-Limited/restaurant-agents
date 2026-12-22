@@ -1,11 +1,13 @@
 """Customer-support escalation to Overwatch (phase 3): the logic behind the escalate_to_overwatch tool.
     . Depends on Progress.rpc only (service-role Supabase RPC, the path ordelo_wa_status uses); no HTTP here.
+    . resend_receipt sends the customer's receipt itself (ordelo_wa_receipt_resend, defined in OrdeloAgent
+      ordelo_datamodels/notifications/ordelo_wa_receipt.sql): one provider attempt, never repeated.
     . The RPC ordelo_wa_support_raise records or claims the case and, when an alert is due, asks OrdeloAgent to send
-      the Telegram message; this module never sends anything and never repeats a call.
+      the Telegram message; escalate never sends anything and never repeats a call.
   Functions/Classes
     . Category, CATEGORIES, RiderLocationOutcome, escalate, update_instructions, rider_location (phase 4:
       rider_instruction_save, defined in OrdeloAgent
-      ordelo_datamodels/ordering/rider_instruction_update.sql)
+      ordelo_datamodels/ordering/rider_instruction_update.sql), resend_receipt
   Key Functions:
     . escalate - resolve the order (linked to this chat only), call the RPC with the verified sender, map the result
       to {"result", "order_number", "category"} (plus raised_at HH:MM UK time for "recent"); any failure is "error"
@@ -17,6 +19,8 @@ from zoneinfo import ZoneInfo
 
 from loguru import logger
 
+from ordelo_wa_agent.menu_card import send_url_card
+from ordelo_wa_agent.progress import RECEIPT_BUTTON, print_hint, render_receipt
 from ordelo_wa_agent.rider_location import deliver_pin, pin_name
 
 Category = Literal[
@@ -160,3 +164,51 @@ async def rider_location(progress, sender: str, message_id: str | None, order_nu
         "result": "pin_sent", "taken_at": details[1], "kind": details[2],
     }
     return RiderLocationOutcome(public, order=claim["order_number"], observed_at=str(claim["observed_at"]))
+
+
+CARD_BODY_MAX = 1024  # WhatsApp's limit for a message with a button; a longer receipt goes out as plain text
+
+
+async def resend_receipt(progress, storefront, sender: str, order_number: str | None, *,
+                         default_order: str | None, wa) -> dict:
+    """Send the receipt of a paid order again because the customer asked. SQL decides access from the verified sender,
+    so an order finished in an earlier chat thread still works while its binding is live. Returns {"result": "sent",
+    "order_number", "itemised"}, "choose" (with order_numbers), "not_charged", "no_access" or "error"."""
+    order = order_number.strip().upper() if order_number and order_number.strip() else default_order
+    try:
+        data = await progress.rpc("ordelo_wa_receipt_resend", p_sender=sender, p_order_number=order)
+    except Exception as exc:
+        logger.warning("ordelo_wa: receipt resend lookup failed error_type={}", type(exc).__name__)
+        return {"result": "error"}
+    result = data.get("result") if isinstance(data, dict) else None
+    if result == "choose":
+        return {"result": "choose", "order_numbers": data.get("order_numbers") or []}
+    if result in {"not_charged", "no_access"}:
+        return {"result": result, **({"order_number": order} if order else {})}
+    if result != "ok":
+        return {"result": "error"}
+    number = data["order_number"]
+    text = render_receipt(data)
+    card = text
+    try:
+        url = await progress.order_page_url(
+            {"order_number": number, "town": data.get("town"), "milestone": {"state": data.get("state")}})
+        if url:  # the order finder has no print button, so the hint goes only with the order page
+            url = f"{url}#receipt"
+            card = f"{text}\n\n{print_hint(data, button=True)}"
+            text = f"{text}\n\n{print_hint(data, button=False)}"
+        else:
+            url = await storefront.order_finder()
+    except Exception as exc:
+        logger.warning("ordelo_wa: receipt page unavailable error_type={}", type(exc).__name__)
+        url = None
+    try:
+        if url and len(card) <= CARD_BODY_MAX:
+            await send_url_card(wa, to=sender, url=url, body=card, title=RECEIPT_BUTTON)
+        else:
+            await wa.send_message(to=sender, text=f"{text}\n{url}" if url else text, reply_to_message_id=None)
+    except Exception as exc:
+        # The provider may have accepted it, so it is not sent again in this turn.
+        logger.warning("ordelo_wa: receipt resend failed error_type={}", type(exc).__name__)
+        return {"result": "error"}
+    return {"result": "sent", "order_number": number, "itemised": data.get("kind") == "full"}

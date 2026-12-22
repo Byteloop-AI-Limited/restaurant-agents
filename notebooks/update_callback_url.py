@@ -6,9 +6,9 @@ from importlib import import_module
 from restaurant_agent_runtime.config.bundle import load_settings_bundle
 
 # APP = "bnat"
-APP = "elas"
+# APP = "elas"
 # APP = "sfcs"
-# APP = "ordelo_agg"
+APP = "ordelo_agg"
 
 # %%
 
