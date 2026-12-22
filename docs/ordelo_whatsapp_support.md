@@ -116,7 +116,23 @@ thread note (`rider_pins`, shown as `last_rider_pin_at` in the fresh order
 facts) and finishes the ticket. A failed send is not repeated. Operations:
 OrdeloAgent `docs/ordelo-wa-operations.md` section 14.
 
-For all three tools, an explicit order must already be linked to the chat. If
+`send_receipt` (22 Dec 2026) calls `ordelo_wa_receipt_resend` when the customer
+asks for a receipt. The app sends the receipt itself, with a **View receipt**
+button to the order page (or the order finder), and the model adds one line. SQL
+checks the verified sender, so an order finished in an earlier chat thread still
+works while its link to the chat is live (up to 23 h 50 min). It can be asked for
+any number of times and never uses up the automatic receipt.
+
+- `sent`: already in the chat. `itemised` is false for a chat that may only see
+  a summary: no items or prices are sent, and the order page has the full list.
+- `choose`: ask which of `order_numbers`. `not_charged`: the hold was released,
+  so there is no receipt. `no_access`: use the order finder.
+- "Amount paid" appears only once the card is charged; before that the text says
+  a hold is placed. It is not a VAT invoice.
+- A receipt over 1,024 characters goes out as plain text with the link, because
+  WhatsApp limits messages that have a button.
+
+For the first three tools, an explicit order must already be linked to the chat. If
 omitted, the peer tries the linked selection, then the sole open order. Only
 escalation can proceed without an order. OrdeloAgent checks access again in SQL.
 
@@ -194,6 +210,14 @@ symbol: escalate
 feature: ordelo-whatsapp-support
 description: >
   Resolves the linked order and calls the OrdeloAgent support-case RPC.
+```
+
+```code-ref
+file: apps/ordelo_agg/src/ordelo_wa_agent/support_tools.py
+symbol: resend_receipt
+feature: ordelo-whatsapp-support
+description: >
+  Sends the receipt of a paid order again when the customer asks.
 ```
 
 ```code-ref

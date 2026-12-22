@@ -192,6 +192,13 @@ Confirm the database's existing `ORDELO_APP_URL` points to that deployment.
 An RPC success does not prove the alert or instruction reached its recipient.
 See the [support flow](../../docs/ordelo_whatsapp_support.md).
 
+### Receipt on request (22 Dec 2026)
+
+Apply [`notifications/ordelo_wa_receipt.sql`](../../../OrdeloAgent/ordelo_datamodels/notifications/ordelo_wa_receipt.sql)
+before deploying the peer: the `send_receipt` tool calls `ordelo_wa_receipt_resend`.
+Without it the customer is not sent a receipt when they ask. The automatic receipt
+does not depend on it. Stop: OrdeloAgent `docs/ordelo-wa-operations.md` section 15.
+
 ### Rider location (14 Dec 2026)
 
 Apply [`rider_location/wa_location.sql`](../../../OrdeloAgent/ordelo_datamodels/rider_location/wa_location.sql)

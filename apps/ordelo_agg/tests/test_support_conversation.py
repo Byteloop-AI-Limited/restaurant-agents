@@ -75,7 +75,7 @@ async def test_bound_tool_names_are_unchanged():
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
     assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions",
-                                 "share_rider_location"]
+                                 "share_rider_location", "send_receipt"]
 
 
 async def test_event_turn_still_binds_update_customer_alone():

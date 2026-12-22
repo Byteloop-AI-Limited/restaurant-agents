@@ -142,7 +142,7 @@ async def test_bound_tools_are_previous_plus_instructions_and_it_is_mutating():
     app, wa = build(model=model)
     await deliver(app, wa, "Hi")
     assert list(model.tools) == [*OLD_TOOLS, "escalate_to_overwatch", "update_delivery_instructions",
-                                 "share_rider_location"]
+                                 "share_rider_location", "send_receipt"]
     assert "update_delivery_instructions" not in READ_ONLY_TOOLS
     assert "share_rider_location" not in READ_ONLY_TOOLS
 

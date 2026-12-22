@@ -7,6 +7,7 @@
       OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_consent.sql: it suppresses Ordelo marketing and invalidates
       a pending marketing Yes/No prompt, and never touches order subscriptions (retire-stop-plan.md section 2).
     . RPC (OrdeloAgent notifications/ordelo_wa_receipt.sql): ordelo_wa_receipt_claim, at most once per order.
+      A customer's later request uses ordelo_wa_receipt_resend (support_tools.resend_receipt), with no limit.
     . Each claim resolves the subscription destination and its current chat thread (never a Python phone lookup).
     . label() and render() are the owner wording table: the facts for the event SystemMessage and the fallback text.
       Delivery says "preparing" only from rider_assigned (the kitchen waits for a rider, ADR 0015); accepted and
@@ -49,6 +50,7 @@ import secrets
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 
@@ -114,6 +116,7 @@ EVENT_SETTLE = 4  # seconds a wake waits before claiming, so one accept sends on
 HANDOVER_RETRY_DELAYS = (0.5, 1, 2, 4, 8, 16, 32)  # bounded while an assignment ticket finishes
 UPDATED = "Your order has an update. Check your order page for details."
 TRACK_BUTTON = "Track order"
+RECEIPT_BUTTON = "View receipt"  # a receipt sent again on request; the order may already be finished
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
 STOP_ALL = "Done. You won't get Ordelo marketing messages or order updates from this chat."
@@ -175,6 +178,15 @@ def render(state: dict[str, Any]) -> str:
     return f"{state['order_number']} · {label(state, pickup=_wall(state))}"
 
 
+def _receipt_date(value: Any) -> str | None:
+    """'21 December 2026 at 19:14' in UK time, or None."""
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(ZoneInfo("Europe/London"))
+    except ValueError:
+        return None
+    return f"{when.day} {when:%B %Y at %H:%M}"
+
+
 def render_receipt(receipt: dict[str, Any]) -> str:
     """Render only the receipt fields already authorised by the database claim."""
     from restaurant_agent_runtime.services.order_management.food_order_reciept import _format_order_item_lines
@@ -188,7 +200,12 @@ def render_receipt(receipt: dict[str, Any]) -> str:
             if receipt.get(key) is not None:
                 lines.append(f"{title}: £{float(receipt[key]):.2f}")
         if receipt.get("final_order_value") is not None:
-            lines.append(f"Payment received (hold placed): £{float(receipt['final_order_value']):.2f}")
+            # payment_state and paid_at come only with a receipt the customer asked for again (ordelo_wa_receipt_resend).
+            charged = receipt.get("payment_state") in {"captured", "refund_pending", "refunded"}
+            lines.append(f"{'Amount paid' if charged else 'Payment received (hold placed)'}: "
+                         f"£{float(receipt['final_order_value']):.2f}")
+        if paid_on := _receipt_date(receipt.get("paid_at")):
+            lines.append(f"Date paid: {paid_on}")
     else:
         lines.append(label({"state": receipt.get("state")}))
     return "\n".join(lines)
