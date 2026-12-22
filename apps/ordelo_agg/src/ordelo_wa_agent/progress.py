@@ -39,7 +39,7 @@
     . Terminal milestone: after the update, order_number/reply_to_msg_id are released when they name this order.
     . finish(accepted) is True when a send returned (or for a not-due record); it always runs in finally.
   Functions/Classes
-    . label, render, render_receipt, order_page, render_details, _wall, _order_start
+    . label, render, render_receipt, print_hint, order_page, render_details, _wall, _order_start
     . Progress (rpc, status, order_event, rider_location, _order_event, order_page_url, details, _handover, _release)
 """
 
@@ -117,6 +117,8 @@ HANDOVER_RETRY_DELAYS = (0.5, 1, 2, 4, 8, 16, 32)  # bounded while an assignment
 UPDATED = "Your order has an update. Check your order page for details."
 TRACK_BUTTON = "Track order"
 RECEIPT_BUTTON = "View receipt"  # a receipt sent again on request; the order may already be finished
+PRINT_BUTTON = "Print or save PDF"  # the button's label on the order page (restaurant-frontend OrderPage.tsx)
+_CHARGED = {"captured", "refund_pending", "refunded"}
 NO_ACCESS = "I can share progress for orders linked to this chat. Open your order page and choose Get updates on WhatsApp."
 STOP = "Done. You won't get order updates from this chat."
 STOP_ALL = "Done. You won't get Ordelo marketing messages or order updates from this chat."
@@ -201,7 +203,7 @@ def render_receipt(receipt: dict[str, Any]) -> str:
                 lines.append(f"{title}: £{float(receipt[key]):.2f}")
         if receipt.get("final_order_value") is not None:
             # payment_state and paid_at come only with a receipt the customer asked for again (ordelo_wa_receipt_resend).
-            charged = receipt.get("payment_state") in {"captured", "refund_pending", "refunded"}
+            charged = receipt.get("payment_state") in _CHARGED
             lines.append(f"{'Amount paid' if charged else 'Payment received (hold placed)'}: "
                          f"£{float(receipt['final_order_value']):.2f}")
         if paid_on := _receipt_date(receipt.get("paid_at")):
@@ -209,6 +211,14 @@ def render_receipt(receipt: dict[str, Any]) -> str:
     else:
         lines.append(label({"state": receipt.get("state")}))
     return "\n".join(lines)
+
+
+def print_hint(receipt: dict[str, Any], *, button: bool) -> str:
+    """How to print the receipt from the order page. The names are the page's own (restaurant-frontend OrderPage.tsx):
+    the section is "Receipt" once the card is charged and "Order summary" while it is only held."""
+    section = "Receipt" if receipt.get("payment_state") in _CHARGED else "Order summary"
+    opening = f"tap *{RECEIPT_BUTTON}*" if button else "open the link below"
+    return f"To print it or save it as a PDF, {opening}, then tap *{PRINT_BUTTON}* in the {section} section."
 
 
 def order_page(base: str, town: str, order_number: str) -> str:

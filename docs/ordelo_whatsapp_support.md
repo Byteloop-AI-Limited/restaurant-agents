@@ -129,7 +129,11 @@ any number of times and never uses up the automatic receipt.
   so there is no receipt. `no_access`: use the order finder.
 - "Amount paid" appears only once the card is charged; before that the text says
   a hold is placed. It is not a VAT invoice.
-- A receipt over 1,024 characters goes out as plain text with the link, because
+- The message ends with how to print: tap **View receipt**, then **Print or save
+  PDF** in the order page's Receipt section ("Order summary" while the card is
+  only held). These names must match restaurant-frontend `OrderPage.tsx`. The
+  line is left out when the button opens the order finder.
+- A message over 1,024 characters goes out as plain text with the link, because
   WhatsApp limits messages that have a button.
 
 For the first three tools, an explicit order must already be linked to the chat. If

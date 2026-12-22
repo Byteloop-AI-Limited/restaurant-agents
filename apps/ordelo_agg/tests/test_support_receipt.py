@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 from ordelo_wa_agent.graph import PROMPT, READ_ONLY_TOOLS, TURN_ENDING_TOOLS
-from ordelo_wa_agent.progress import RECEIPT_BUTTON, render_receipt
+from ordelo_wa_agent.progress import PRINT_BUTTON, RECEIPT_BUTTON, render_receipt
 from ordelo_wa_agent.support_tools import CARD_BODY_MAX, resend_receipt
 
 from test_app import PHONE, call, deliver
@@ -104,12 +104,24 @@ async def test_the_card_opens_the_order_page_or_the_finder():
         assert "Amount paid: £35.45" in sent[0]["text"]
 
 
+async def test_the_card_says_how_to_print_from_the_order_page():
+    held = {**PAID, "payment_state": "authorised", "paid_at": None}
+    for data, section in ((PAID, "Receipt"), ({**PAID, "payment_state": "refunded"}, "Receipt"), (held, "Order summary")):
+        _, sent = await resend(data)
+        assert sent[0]["text"].endswith(
+            f"tap *{RECEIPT_BUTTON}*, then tap *{PRINT_BUTTON}* in the {section} section.")
+    _, sent = await resend(page=None)  # the order finder has no print button
+    assert PRINT_BUTTON not in sent[0]["text"]
+    assert PRINT_BUTTON not in render_receipt(PAID)  # so the automatic receipt is unchanged
+
+
 async def test_a_receipt_too_long_for_a_card_goes_out_as_text():
     items = [{"product_name": f"Dish number {n} with a long name", "quantity": 1, "price": 1, "modifications": []}
              for n in range(60)]
     out, sent = await resend({**PAID, "items": items})
     assert out["result"] == "sent" and len(sent[0]["text"]) > CARD_BODY_MAX
     assert "buttons" not in sent[0] and sent[0]["text"].endswith("/orders/x")
+    assert "open the link below" in sent[0]["text"] and RECEIPT_BUTTON not in sent[0]["text"]
 
 
 async def test_a_summary_chat_gets_no_prices():
@@ -138,6 +150,6 @@ async def test_failures_are_reported_and_not_repeated():
 
 def test_the_tool_is_mutating_and_the_prompt_explains_it():
     assert "send_receipt" not in READ_ONLY_TOOLS | TURN_ENDING_TOOLS
-    for needle in ("call send_receipt once", "View receipt button",
+    for needle in ("call send_receipt once", "View receipt button", PRINT_BUTTON,
                    "not_charged: say the card was not", "not a VAT invoice"):
         assert needle in PROMPT, needle

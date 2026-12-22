@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from ordelo_wa_agent.menu_card import send_url_card
-from ordelo_wa_agent.progress import RECEIPT_BUTTON, render_receipt
+from ordelo_wa_agent.progress import RECEIPT_BUTTON, print_hint, render_receipt
 from ordelo_wa_agent.rider_location import deliver_pin, pin_name
 
 Category = Literal[
@@ -189,16 +189,21 @@ async def resend_receipt(progress, storefront, sender: str, order_number: str | 
         return {"result": "error"}
     number = data["order_number"]
     text = render_receipt(data)
+    card = text
     try:
         url = await progress.order_page_url(
             {"order_number": number, "town": data.get("town"), "milestone": {"state": data.get("state")}})
-        url = url or await storefront.order_finder()
+        if url:  # the order finder has no print button, so the hint goes only with the order page
+            card = f"{text}\n\n{print_hint(data, button=True)}"
+            text = f"{text}\n\n{print_hint(data, button=False)}"
+        else:
+            url = await storefront.order_finder()
     except Exception as exc:
         logger.warning("ordelo_wa: receipt page unavailable error_type={}", type(exc).__name__)
         url = None
     try:
-        if url and len(text) <= CARD_BODY_MAX:
-            await send_url_card(wa, to=sender, url=url, body=text, title=RECEIPT_BUTTON)
+        if url and len(card) <= CARD_BODY_MAX:
+            await send_url_card(wa, to=sender, url=url, body=card, title=RECEIPT_BUTTON)
         else:
             await wa.send_message(to=sender, text=f"{text}\n{url}" if url else text, reply_to_message_id=None)
     except Exception as exc:
