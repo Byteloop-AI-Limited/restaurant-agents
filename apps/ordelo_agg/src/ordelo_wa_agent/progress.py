@@ -5,7 +5,7 @@
       ordelo_wa_profile_check_claim, ordelo_wa_stop and ordelo_wa_dual_stop through Progress.rpc, and
       ordelo_wa_marketing_withdraw through Progress.withdraw_marketing. That marketing-only RPC is defined in
       OrdeloAgent ordelo_datamodels/notifications/ordelo_wa_consent.sql: it suppresses Ordelo marketing and invalidates
-      a pending marketing Yes/No prompt, and never touches order subscriptions (retire-stop-plan.md section 2).
+      a pending marketing Yes/No prompt, and never touches order subscriptions (ADR-0035).
     . RPC (OrdeloAgent notifications/ordelo_wa_receipt.sql): ordelo_wa_receipt_claim, at most once per order.
       A customer's later request uses ordelo_wa_receipt_resend (support_tools.resend_receipt), with no limit.
     . Each claim resolves the subscription destination and its current chat thread (never a Python phone lookup).
@@ -15,7 +15,7 @@
       rider collecting from the restaurant (RIDER_PICKUP); collection is preparing from accepted.
       The event SystemMessage asks the model to send label() unchanged, so the wording table is what customers read.
       Track order appears only on the payment receipt (owner Q6); nothing sent carries a STOP instruction.
-  Order event flow (Progress.order_event, plan agent-run-order-events.md P2):
+  Order event flow (Progress.order_event, OrdeloAgent ADR 0020):
     . The claim may include restaurant_name and restaurant_phone for collection update contact wording.
     . After a ready collection update returns, mark the linked order released and recompute retention.
     . A wake first waits EVENT_SETTLE (4 s): the claim snapshots the current milestone, so a burst of writes (accept,
@@ -76,7 +76,7 @@ _LABELS = {
     "collected": "Your order was collected.",
     "cancelled": "Your order was cancelled.",
 }
-# Owner wording table (plans/ordelo-wa-conversation/in-progress-chat-fixes.md, fix 2, revised 8 Dec 2026). A delivery
+# Owner wording table (revised 8 Dec 2026). A delivery
 # kitchen starts cooking only once a rider is assigned (OrdeloAgent ADR 0015), so "preparing" is said for delivery
 # from rider_assigned; accepted/looking_for_rider say a rider is being assigned. A collection order in the kitchen
 # is preparing from accepted. Once a rider is assigned (or the kitchen is preparing) a delivery pickup time adds

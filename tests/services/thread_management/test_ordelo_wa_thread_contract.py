@@ -1,6 +1,6 @@
 """S0.1 characterization: thread keys and SQL the ORDELO_WA peer must not reuse.
 
-ORDELO_WA is a peer app (plans/ordelo-whatsapp-aggregator in OrdeloAgent),
+ORDELO_WA is a peer app (docs/ordelo-wa-decisions.md in OrdeloAgent),
 not a restaurant. These tests pin today's restaurant thread behaviour; the
 docstrings name the hazards the S1 peer allocator must avoid. Nothing here
 changes runtime code.

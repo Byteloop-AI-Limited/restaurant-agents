@@ -107,7 +107,7 @@ STOP_ORDER_REQUEST = re.compile(
 STOP_AMBIGUOUS_REQUEST = re.compile(
     r"\b(?:stop|don't|do not|no more)\b.{0,45}\b(?:messag\w*|notifications?|updates)\b|\bunsubscribe\b", re.I)
 # A short reply to STOP_CLARIFY, matched only as the whole message and only right after the clarification, so the
-# choice works without the model (retire-stop-plan.md 2: withdrawal must work during a model outage).
+# choice works without the model (ADR-0035: withdrawal must work during a model outage).
 CLARIFY_ANSWERS = {
     "marketing": re.compile(r"(?:just |only )?(?:stop )?(?:the )?(?:ordelo )?(?:offers?|marketing|promotions?|promos?)"
                             r"(?: from ordelo)?(?: only)?(?: please)?", re.I),
@@ -356,7 +356,7 @@ class AgentState(TypedDict, total=False):
     linked_orders: dict[str, LinkedOrder]
     saved_details: dict[str, str]
     private_details: dict[str, dict[str, str]]
-    pending_stop: dict  # Compat: remove after <24h + rollback window> (retire-stop-plan.md step 2.3)
+    pending_stop: dict  # Compat: remove after <24h + rollback window> (ADR-0035)
     consent_prompt_until: float
     menu_open_card: MenuCard | None
     menu_location_card: MenuCard | None
@@ -748,7 +748,7 @@ class ConversationActions:
     async def stop_now(self, context: RunContext, state: AgentState, scope: Literal["order", "all"]) -> AgentState | None:
         """Run the order-only stop (ordelo_wa_stop) or the dual stop (ordelo_wa_dual_stop) and acknowledge after the
         write. Returns the state update, or None when the write failed (a polite failure reply was sent)."""
-        # TODO(retire-stop-plan.md step 2.2): "stop order updates" still runs the full ordelo_wa_stop (stops this chat's
+        # TODO(ADR-0035): "stop order updates" still runs the full ordelo_wa_stop (stops this chat's
         # subscriptions, expires private grants, clears tracked orders); a narrower notification preference is later.
         try:
             rpc = "ordelo_wa_dual_stop" if scope == "all" else "ordelo_wa_stop"
@@ -1317,7 +1317,7 @@ def build_graph(actions: ConversationActions):
         context = runtime.context
         data = context.callback
         if data.action == "/OrdeloStop":
-            # Compat: remove after <24h + rollback window> (retire-stop-plan.md step 2.3). STOP Yes/No cards are no
+            # Compat: remove after <24h + rollback window> (ADR-0035). STOP Yes/No cards are no
             # longer issued; an already-issued card keeps its original scope, context, expiry and one-use validation.
             pending = state.get("pending_stop") or {}
             token = getattr(data, "token", "")
@@ -1344,7 +1344,7 @@ def build_graph(actions: ConversationActions):
                 "messages": [SystemMessage(content="Marketing choice processed.")]}
 
     async def stop_request(state: AgentState, runtime: Runtime[RunContext]) -> dict:
-        """A clear opt-out, handled without the model and without a second confirmation (retire-stop-plan.md 2)."""
+        """A clear opt-out, handled without the model and without a second confirmation (ADR-0035)."""
         context = runtime.context
         if context.stop_scope == "clarify":
             await actions.clarify_stop(context)

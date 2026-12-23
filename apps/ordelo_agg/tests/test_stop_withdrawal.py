@@ -1,5 +1,5 @@
-"""Retire STOP (retire-stop-plan.md section 2): no STOP card or button; withdrawal is scoped by intent, works without
-the model and is acknowledged only after its write. Old STOP Yes/No cards are still honoured (step 2.3 compat)."""
+"""Retire STOP (ADR-0035): no STOP card or button; withdrawal is scoped by intent, works without
+the model and is acknowledged only after its write. Old STOP Yes/No cards are still honoured."""
 
 import re
 import time

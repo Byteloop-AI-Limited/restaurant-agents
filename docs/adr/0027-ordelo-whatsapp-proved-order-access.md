@@ -59,7 +59,7 @@ releases.
 
 ## Proposed amendment (8 December 2026): payment receipt in the chat
 
-Status: **Proposed.** It becomes Accepted when phase P2 of OrdeloAgent `plans/ordelo-wa-conversation/agent-run-order-events.md` is live-checked.
+Status: **Proposed.** It becomes Accepted when phase P2 (the agent runs on order events; OrdeloAgent `docs/adr/0020-order-progress-is-one-projection-woken-by-a-database-signal.md`) is live-checked.
 
 When a linked web order is paid, the chat receives a payment receipt without the order-page proof, in two cases:
 
@@ -105,4 +105,4 @@ detail.
 - [Existing peer detail send](../../apps/ordelo_agg/src/ordelo_wa_agent/progress.py#L135)
 - [Current order grant verification](../../../OrdeloAgent/utils_common/web_ordering/order_access.py#L79)
 - [Unwired signed peer commands](../../../OrdeloAgent/utils_common/ordelo_wa/peer_command.py#L1)
-- [Phase-one order updates plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/order-updates.md)
+- [Phase-one order updates plan](https://github.com/Byteloop-AI-Limited/OrdeloAgent/blob/761bdf3001b27460ed41568aa665fb34a8109825/plans/ordelo-wa-conversation/order-updates.md)
