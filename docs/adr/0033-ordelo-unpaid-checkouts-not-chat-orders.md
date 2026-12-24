@@ -47,7 +47,7 @@ The SQL was applied live at about 18:05 UTC; the updated peer was verified local
 but the Fly peer still runs old code and needs deployment. Changes are uncommitted
 in both repositories. A live Check status button tap and the revised greeting
 wording still need verification; basket-key restoration and a WhatsApp template
-fallback remain follow-ups. See the [plan](../../../OrdeloAgent/plans/2026-12-14-ordelo-wa-unpaid-checkout-and-inactivity.md)
+fallback remain follow-ups. See the [open items](../../../OrdeloAgent/docs/to-do.md)
 and [run report](../../../OrdeloAgent/docs/releases/verify-test-order-local-setup-2026-12-14-ordelo-wa-unpaid-checkout.md).
 
 ## References

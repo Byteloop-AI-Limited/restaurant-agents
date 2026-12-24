@@ -59,7 +59,7 @@ must never import another app package (constitution), so the restaurant apps can
 
 ## References
 
-- `plans/elas-move-and-delivery-support.md`
+- Plan: [elas-move-and-delivery-support.md](https://github.com/Byteloop-AI-Limited/restaurant-agents/blob/10450366f7b4ce08ca6a55055f0b8ab1c1f2de6c/plans/elas-move-and-delivery-support.md)
 - `apps/ordelo_agg/src/ordelo_wa_agent/support_tools.py`, `graph.py` (escalation and instruction prompt rules)
 - `packages/restaurant-agent-runtime/src/restaurant_agent_runtime/rest_agent/agents/delivery.py` (delivery tools)
 - OrdeloAgent `ordelo_datamodels/notifications/ordelo_wa_support_case.sql`,

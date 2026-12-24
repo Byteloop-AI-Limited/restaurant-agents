@@ -3,7 +3,7 @@
 send_url_card is the shared sender; send_menu_card ("Open menu") and progress.Progress's private order-page link
 ("Open order page") use it.
 
-Owner decision (plans/ordelo-wa-conversation/agent-and-threads.md, "WhatsApp card, enquiry and CTA"): every
+Owner decision (ADR-0029): every
 shopping reply is one Ordelo-branded card whose single button opens the link the handler already built
 (town picker, configured town, or picker with an opaque postcode hint). With an Ordelo image configured the card
 is an image with a caption; otherwise the same caption and button go in a text message.

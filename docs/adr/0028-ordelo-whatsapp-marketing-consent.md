@@ -91,4 +91,4 @@ current STOP path stops only order-progress subscriptions.
   - Note (7 December 2026): `intent.py` was removed by [ADR-0029](0029-ordelo-peer-conversation-follows-sfcs-agent-pattern.md); STOP now reaches the agent graph (`graph.py`), which sends a Yes/No card.
 - [Existing restaurant re-ask predicate](../../packages/restaurant-agent-runtime/src/restaurant_agent_runtime/services/ordelo_service/datamodels/cust_rest_map_pymodel.py#L100)
 - [Restaurant consent schema](../../../OrdeloAgent/ordelo_datamodels/core/cust_rest_map.sql#L35) and [current order-only STOP SQL](../../../OrdeloAgent/ordelo_datamodels/notifications/ordelo_wa_progress.sql#L253)
-- [Ordelo marketing consent plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/marketing-consent.md)
+- [Ordelo marketing consent plan](https://github.com/Byteloop-AI-Limited/OrdeloAgent/blob/761bdf3001b27460ed41568aa665fb34a8109825/plans/ordelo-wa-conversation/marketing-consent.md)

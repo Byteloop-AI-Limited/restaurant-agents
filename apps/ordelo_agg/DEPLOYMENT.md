@@ -43,7 +43,9 @@ and the [run report](../../../OrdeloAgent/docs/releases/verify-test-order-local-
 
 Set `ORDELO_WA_HOLD` in the Ordelo WhatsApp peer's process environment.
 The app reads it at startup. The only values are `on` and `off`. Unset defaults
-to `off`. The peer's [Fly manifest](fly.toml) sets it to `on` for pre-launch.
+to `off`. The peer's [Fly manifest](fly.toml) sets it to `off` since the launch on
+16 December 2026. A Fly secret of the same name exists on the app and overrides the
+manifest; check it with `fly secrets list` before relying on the file.
 
 | Value | Behavior |
 | --- | --- |
@@ -55,10 +57,10 @@ announces 16 December and links to `/town/orpington?via=wa`.
 During an authorized pre-launch canary, send a greeting from a public number, open
 the Orpington menu and confirm that an Overwatch number reaches the assistant.
 
-To open the bot on launch day, change `ORDELO_WA_HOLD` to `"off"` in `fly.toml`
-and apply the peer deployment command above. The setting takes effect when the
-peer starts with the new environment. Send a greeting from a public number and
-confirm it reaches the assistant.
+To change the hold, set the Fly secret, or remove the secret and set `ORDELO_WA_HOLD`
+in `fly.toml`, then apply the peer deployment command above. The setting takes effect
+when the peer starts with the new environment. Send a greeting from a public number and
+confirm the result.
 
 Keep the hold handlers and tests for reuse. Before turning it back on for
 maintenance or another event, replace `HOLD_WELCOME` and `HOLD_NO_LINK` in

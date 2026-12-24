@@ -45,7 +45,7 @@ Refunds stay manual, by operations; no agent refunds or promises one, and nothin
 
 ## References
 
-- `plans/elas-move-and-delivery-support.md`
+- Plan: [elas-move-and-delivery-support.md](https://github.com/Byteloop-AI-Limited/restaurant-agents/blob/10450366f7b4ce08ca6a55055f0b8ab1c1f2de6c/plans/elas-move-and-delivery-support.md)
 - `packages/restaurant-agent-runtime/src/restaurant_agent_runtime/watomation/routers/rider_event_hooks.py`
 - `packages/restaurant-agent-runtime/src/restaurant_agent_runtime/rest_agent/specialist_lifecycle.py`
 - OrdeloAgent `ordelo/job_exit.py`, `watomation/routers/delivery_hooks.py`

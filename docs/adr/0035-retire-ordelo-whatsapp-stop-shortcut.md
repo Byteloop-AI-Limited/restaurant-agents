@@ -50,7 +50,7 @@ withdrawing marketing consent must be as easy as giving it.
 
 ## References
 
-- [Retire-STOP plan](../../../OrdeloAgent/plans/ordelo-wa-conversation/retire-stop-plan.md)
+- [Retire-STOP plan](https://github.com/Byteloop-AI-Limited/OrdeloAgent/blob/761bdf3001b27460ed41568aa665fb34a8109825/plans/ordelo-wa-conversation/retire-stop-plan.md)
 - [Peer deployment guide](../../apps/ordelo_agg/DEPLOYMENT.md)
 - [Withdrawal tests](../../apps/ordelo_agg/tests/test_stop_withdrawal.py)
 - [Consent SQL](../../../OrdeloAgent/ordelo_datamodels/notifications/ordelo_wa_consent.sql)

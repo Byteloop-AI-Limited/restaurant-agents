@@ -168,11 +168,24 @@ are complete. The following work is intentionally deferred.
 The detailed rationale and source references remain in
 `docs/architecture/shared-agent-runtime-decisions.md`.
 
+## Order events run by the agent: follow-ups (added 23 Dec 2026)
+
+Left over from the finished plan that made order events run through the agent (OrdeloAgent ADR 0020).
+
+- [ ] **Remove the real phone number used as a default.** Three debug routes in
+  `packages/restaurant-agent-runtime/src/restaurant_agent_runtime/watomation/routers/thread_hooks.py`
+  (`/debug-state-values`, `/debug-state`, `/debug-admin-state`) use it when no `recipient` is given. Make `recipient` required.
+- [ ] **Build the system message for an order event in one place.** Seven places write it by hand. The rider ones leave out
+  "Then end this turn", so the agent can carry on talking after the update.
+- [ ] **Check the order page link inside WhatsApp's own browser on iPhone.** It may keep cookies separately from Safari, so a
+  customer could lose access when they switch. Not tested.
+- [ ] **The old `sfcs` checkout still has the earlier pattern.** Fix it there or retire the copy.
+
 ## Remove leftover restaurant-admin code (owner: Lohith; added 15 Oct 2026)
 
 This runtime does not talk to restaurant admins. OrdeloAgent owns every
 restaurant-facing message and button (WhatsApp from Ordelo's own number, and now
-Telegram; see OrdeloAgent `plans/telegram-rest-admin-scaffold-plan.md`, phases 7-8).
+Telegram; see OrdeloAgent `docs/telegram-layer.md`).
 The code below is left over from before that split. Remove it once the checks
 below pass. Nothing here is urgent and nothing has been removed yet.
 

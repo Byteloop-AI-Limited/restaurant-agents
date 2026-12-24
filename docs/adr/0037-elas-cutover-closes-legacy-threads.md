@@ -41,6 +41,6 @@ failure mode is a broken first turn for a real customer.
 
 ## References
 
-- `plans/elas-move-and-delivery-support.md` (cutover runbook)
+- Cutover runbook: [elas-move-and-delivery-support.md](https://github.com/Byteloop-AI-Limited/restaurant-agents/blob/10450366f7b4ce08ca6a55055f0b8ab1c1f2de6c/plans/elas-move-and-delivery-support.md)
 - `packages/restaurant-agent-runtime/src/restaurant_agent_runtime/services/thread_management/thread_handler.py`
 - `elai/services/thread_management/` (legacy thread handler, same table)

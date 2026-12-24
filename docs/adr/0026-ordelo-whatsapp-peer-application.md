@@ -11,7 +11,7 @@
 Ordelo needs its own customer WhatsApp number where people can start an order
 for any onboarded restaurant through the Ordelo web storefront (the "Ordelo
 WhatsApp aggregator", app key `ORDELO_WA`; plan in OrdeloAgent
-`plans/ordelo-whatsapp-aggregator/`). The owner placed it in this repository
+`docs/ordelo-wa-decisions.md`). The owner placed it in this repository
 (decision D4) as a distinct customer flow.
 
 The constitution described only Restaurant Applications. Each one has a
@@ -74,4 +74,4 @@ receives is a claim, not an identity.
 - [CONSTITUTION.md, Peer applications](../../CONSTITUTION.md#peer-applications)
 - [ADR-0003](0003-one-isolated-runtime-and-whatsapp-client-per-application.md)
 - [ADR-0022](0022-disable-webhook-signature-validation.md)
-- OrdeloAgent `plans/archive/ordelo-whatsapp-aggregator/technical-implementation.md`
+- OrdeloAgent [technical implementation](https://github.com/Byteloop-AI-Limited/OrdeloAgent/blob/761bdf3001b27460ed41568aa665fb34a8109825/plans/archive/ordelo-whatsapp-aggregator/technical-implementation.md)
