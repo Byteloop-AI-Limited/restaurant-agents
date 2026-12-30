@@ -45,8 +45,9 @@ for the complete ownership model.
 
 1. Selecting Collection/Takeaway is handled deterministically by
    `select_service_handler()`. It calls the runtime-owned availability policy;
-   a normal recipient who is unavailable receives `Ordering is currently closed.`, while
-   an approved or Overwatch recipient proceeds without an LLM availability
+   a normal recipient who is unavailable receives the next opening time when available
+   or `Ordering is currently closed.` during the cutoff. An approved or Overwatch
+   recipient proceeds without an LLM availability
    check.
 2. An approved callback persists `active_agent="takeaway_agent"` and the
    selection without invoking the model, then sends the collection menu through

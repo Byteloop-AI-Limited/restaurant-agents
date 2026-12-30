@@ -193,6 +193,14 @@ class OperationalLookupCache:
             return True
         return self.get_restaurant_master().service_hours.is_open(at)
 
+    def closed_order_message(self) -> str:
+        """Give the next opening time unless the venue is still open during its order cutoff."""
+        schedule = self.get_restaurant_master().service_hours
+        now = datetime.now(UK_TZ)
+        if schedule.is_open(now):
+            return "Ordering is currently closed."
+        return schedule.format_today(now)
+
     def reset(
         self,
         *,

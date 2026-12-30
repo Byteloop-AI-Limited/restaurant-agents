@@ -237,7 +237,8 @@ calls one of these two methods rather than re-checking
 New-order availability is determined before the model is involved. An approved
 collection callback or transfer sends its menu directly; an approved delivery
 flow starts address capture/confirmation; and a closed normal recipient gets a
-single `Ordering is currently closed.` message. The model never asks a customer
+single reply with the next opening time, or `Ordering is currently closed.` during
+the order cutoff. The model never asks a customer
 for the current date or time to decide whether a new order is available.
 
 ## Customization Contract

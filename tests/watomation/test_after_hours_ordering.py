@@ -18,15 +18,19 @@ def test_is_ordering_request_recognizes_delivery_and_collection_intent():
 
 
 @pytest.mark.asyncio
-async def test_after_hours_ordering_uses_exact_closed_message():
+async def test_after_hours_ordering_includes_next_opening():
     wa = SimpleNamespace(send_message=AsyncMock())
     msg = SimpleNamespace(sender="447000000001", text="I want collection")
-    runtime = SimpleNamespace(operational_lookups=SimpleNamespace())
+    runtime = SimpleNamespace(
+        operational_lookups=SimpleNamespace(
+            closed_order_message=lambda: "We are currently closed. We open Wednesday at 12 pm."
+        )
+    )
 
     await send_closed_message(wa, msg, runtime=runtime)
 
     wa.send_message.assert_awaited_once_with(
-        to="447000000001", text="Ordering is currently closed."
+        to="447000000001", text="We are currently closed. We open Wednesday at 12 pm."
     )
 
 

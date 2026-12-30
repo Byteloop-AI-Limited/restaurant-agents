@@ -234,6 +234,9 @@ class FakeOperationalLookups:
         self.takeaway_open = takeaway_open
         self.overwatch_recipients = set(overwatch_recipients)
 
+    def closed_order_message(self):
+        return "Ordering is currently closed."
+
     def accepts_new_order(self, order_type, recipient, at=None):
         if recipient in self.overwatch_recipients:
             return True

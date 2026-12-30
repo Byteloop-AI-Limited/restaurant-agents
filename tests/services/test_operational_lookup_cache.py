@@ -172,6 +172,31 @@ def test_accepts_new_order_and_is_open_bypass_for_overwatch_when_closed():
     assert cache.is_open(None, at) is False
 
 
+@pytest.mark.parametrize(
+    ("day", "hour", "minute", "expected"),
+    [
+        (29, 15, 24, "We are currently closed. We open Wednesday at 12 pm."),
+        (30, 21, 50, "Ordering is currently closed."),
+    ],
+)
+def test_closed_order_message_distinguishes_holiday_from_cutoff(monkeypatch, day, hour, minute, expected):
+    at = datetime(2026, 12, day, hour, minute, tzinfo=UK_TZ)
+    monkeypatch.setattr(
+        "restaurant_agent_runtime.services.operational_lookup_cache.datetime",
+        SimpleNamespace(now=lambda tz: at),
+    )
+    row = _restaurant_master_row(service_hours_json={
+        "tue": [["12:00", "22:00"]],
+        "wed": [["12:00", "22:00"]],
+        "dates": {"2026-12-29": [["00:00", "00:01"]]},
+    })
+    cache = OperationalLookupCache(
+        rest_ref="SFCS", database_client=FakeDatabaseClient({}, restaurant_master_row=row)
+    )
+    assert not cache.accepts_new_order("delivery", "447000000002", at)
+    assert cache.closed_order_message() == expected
+
+
 def test_accepts_new_order_and_is_open_delegate_to_restaurant_master_when_open():
     open_row = _restaurant_master_row(service_hours_json={"mon": [["09:00", "23:00"]]})
     database_client = FakeDatabaseClient({}, restaurant_master_row=open_row)

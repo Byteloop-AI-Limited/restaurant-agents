@@ -149,7 +149,9 @@ async def send_closed_message(
                 return
 
     if is_ordering_request(msg):
-        await wa.send_message(to=msg.sender, text="Ordering is currently closed.")
+        await wa.send_message(
+            to=msg.sender, text=runtime.operational_lookups.closed_order_message()
+        )
         return
 
     schedule = runtime.operational_lookups.get_restaurant_master().service_hours

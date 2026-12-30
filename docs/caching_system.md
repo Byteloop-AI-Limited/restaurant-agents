@@ -48,7 +48,8 @@ new call site.
 For new-order interactions, the availability result is final: an approved
 collection selection sends the menu directly, an approved delivery selection
 continues to the address flow, and an unavailable normal recipient receives a
-single `Ordering is currently closed.` message. The model must not ask for the
+single message with the next opening time when the venue is closed. During the
+order cutoff it says `Ordering is currently closed.` The model must not ask for the
 date or time or make a second hours decision.
 
 ```python

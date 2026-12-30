@@ -53,8 +53,8 @@ for the complete ownership model.
    `ContextSchema` from the exact `RestaurantRuntime`.
 4. `route_initial()` follows the persisted `active_agent`. Delivery selection
    and `transfer_to_delivery` first use the runtime-owned availability policy.
-   A closed normal recipient receives `Ordering is currently closed.` without a model
-   turn; an approved recipient enters `delivery_agent` with availability already
+   A closed normal recipient receives the next opening time when available, or
+   `Ordering is currently closed.` during the cutoff, without a model turn; an approved recipient enters `delivery_agent` with availability already
    final.
 5. `build_delivery_agent()` creates the native LangChain agent with the
    app-owned complete prompt, shared state/context schemas, common WhatsApp

@@ -37,10 +37,11 @@ async def send_new_order_closed_message(
     *,
     recipient: str,
     wa_client: WhatsApp,
+    operational_lookups: OperationalLookupCache,
     reply_to_message_id: str | None = None,
 ) -> str:
     """Send the authoritative unavailable-service response without an LLM turn."""
-    text = "Ordering is currently closed."
+    text = operational_lookups.closed_order_message()
     await wa_client.send_message(
         to=recipient,
         text=text,
@@ -70,6 +71,7 @@ async def send_new_order_menu(
         await send_new_order_closed_message(
             recipient=recipient,
             wa_client=wa_client,
+            operational_lookups=operational_lookups,
             reply_to_message_id=reply_to_message_id,
         )
         return "closed"

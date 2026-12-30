@@ -119,7 +119,10 @@ async def test_closed_typed_selection_does_not_overwrite_released_state():
     )
     wa_client = SimpleNamespace(send_message=AsyncMock())
     runtime = SimpleNamespace(
-        operational_lookups=SimpleNamespace(accepts_new_order=lambda *_: False),
+        operational_lookups=SimpleNamespace(
+            accepts_new_order=lambda *_: False,
+            closed_order_message=lambda: "Ordering is currently closed.",
+        ),
         async_wa_client=wa_client,
         presentation=SimpleNamespace(restaurant_selection=None),
     )

@@ -137,6 +137,7 @@ async def route_tool_service_selection(
         await send_new_order_closed_message(
             recipient=context.recipient,
             wa_client=context.wa_client,
+            operational_lookups=context.operational_lookups,
             reply_to_message_id=state.get("reply_to_msg_id"),
         )
         return Command(
@@ -289,7 +290,9 @@ async def route_service_selection(
 
     if disposition == "closed":
         await send_new_order_closed_message(
-            recipient=recipient, wa_client=runtime.async_wa_client
+            recipient=recipient,
+            wa_client=runtime.async_wa_client,
+            operational_lookups=runtime.operational_lookups,
         )
         return
 
