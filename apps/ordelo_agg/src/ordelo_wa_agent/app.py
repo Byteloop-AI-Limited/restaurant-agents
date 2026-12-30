@@ -12,6 +12,7 @@
     . GET /thread-hooks/debug-state-by-thread: local read of an Ordelo WhatsApp checkpoint by exact ID
     . POST /entry-status: the shopping-link in-progress check OrdeloAgent calls (ADR 0030); fails with 503, never
       returns or logs the customer's phone or the token hash
+    . GET /internal/activity: busy/idle counters for the external idle-suspend job; counts only, no customer data
 """
 
 import asyncio
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field
 from pywa import filters
 from pywa.handlers import CallbackButtonHandler, CallbackSelectionHandler, MessageHandler, MessageStatusHandler
 
+from restaurant_agent_runtime.watomation import activity
 from restaurant_agent_runtime.watomation.routers.thread_hooks import (
     STALE_THREAD_TERMINATION_CONCURRENCY,
     STALE_THREAD_TERMINATION_SYSTEM_MSG,
@@ -164,6 +166,9 @@ def create_ordelo_wa_app(
             await settings.pg.close_pool()
 
     app = FastAPI(title="Ordelo WhatsApp peer", lifespan=lifespan)
+    # Every turn, wake and stale run happens inside a request (its BackgroundTasks included), so active_requests alone
+    # covers all work here; active_jobs and active_agent_runs stay 0. Work started outside a request would be invisible.
+    app.add_middleware(activity.ActivityMiddleware)
     wa = wa_factory(settings, app)
     storefront = storefront_factory(settings) if storefront_factory else Storefront(settings.database_client)
     progress = Progress(settings.database_client, wa, storefront)
@@ -184,6 +189,10 @@ def create_ordelo_wa_app(
     @app.get("/healthz", include_in_schema=False)
     async def healthz():
         return {"status": "ok"}
+
+    @app.get("/internal/activity", include_in_schema=False)
+    async def internal_activity():
+        return activity.snapshot()
 
     @app.get("/identity")
     async def identity():

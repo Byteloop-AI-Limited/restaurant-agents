@@ -243,6 +243,9 @@ What this means for code in this repo:
 - **Waking is automatic.** The next inbound webhook resumes the Machine through
   Fly's proxy. A resume normally takes a second or two; a fallback cold boot
   takes longer, and Meta retries a webhook that fails.
+- **The Ordelo WhatsApp peer** (`ordelo-wa-agent`, `apps/ordelo_agg`) builds its
+  own app and serves the same endpoint. All its work runs inside a request or
+  that request's `BackgroundTasks`, so it shows up in `active_requests` only.
 - **New apps** need a `fly_config` row before they are suspended (see
   `docs/onboarding-new-fly-app.md`, "Optional: idle suspend").
 
